@@ -1,0 +1,22 @@
+# Windows / .NET
+win11-tray/bin/
+win11-tray/obj/
+win11-tray/Packaging/*.msix
+win11-tray/Packaging/*.cer
+.vs/
+*.user
+*.suo
+
+# Android / Gradle
+android-find-x8/.gradle/
+android-find-x8/build/
+android-find-x8/app/build/
+android-find-x8/local.properties
+.idea/
+*.apk
+*.aab
+*.iml
+
+# OS / Misc
+.DS_Store
+Thumbs.db

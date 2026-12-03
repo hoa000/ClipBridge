@@ -1,0 +1,1097 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using ClipBridge.Win.Core;
+using ClipBridge.Win.Protocol;
+
+namespace ClipBridge.Win.Transport;
+
+/// <summary>
+/// 基于纯 TcpListener 的免特权服务（45888 端口同时承载 RFC 6455 WebSocket 剪切板同步与 HTTP POST /upload 流式文件接收）。
+/// </summary>
+public sealed class LanWebSocketServer : IDisposable
+{
+    public const int WsPort = 45888;
+    public const int DiscoveryPort = 45889;
+    public const int MaxWebSocketFrameBytes = 12 * 1024 * 1024; // 12 MB（容纳 10MB payload + 帧头与冗余）
+    private const int UploadBufferSize = 64 * 1024; // 64 KB 流式缓冲
+    private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    private readonly string _token;
+    private readonly Func<string> _getSaveDirectory;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly object _fileLock = new();
+    private readonly object _batchLock = new();
+    private readonly object _outgoingLock = new();
+    private readonly Dictionary<string, UploadBatch> _batches = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, OutgoingFileEntry> _outgoingFiles = new(StringComparer.Ordinal);
+    private TcpListener? _listener;
+    private ClientSession? _activeSession;
+
+    public bool IsConnected => _activeSession?.IsOpen == true;
+    public event Action<bool>? ConnectionStateChanged;
+    public event Action<ClipFrame>? FrameReceived;
+    public event Action<IReadOnlyList<string>>? FilesReceived;
+
+    public LanWebSocketServer(string token, Func<string>? getSaveDirectory = null)
+    {
+        _token = token;
+        _getSaveDirectory = getSaveDirectory ?? AppConfig.GetDefaultSaveDirectory;
+    }
+
+    public void Start()
+    {
+        _listener = new TcpListener(IPAddress.Any, WsPort);
+        _listener.Start();
+
+        _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        _ = Task.Run(() => BroadcastLoopAsync(_cts.Token));
+    }
+
+    private async Task BroadcastLoopAsync(CancellationToken ct)
+    {
+        using var udp = new UdpClient { EnableBroadcast = true };
+        var payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            app = "ClipBridge",
+            port = WsPort,
+            name = Environment.MachineName
+        }));
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var targets = GetBroadcastEndpoints();
+                foreach (var endpoint in targets)
+                {
+                    try
+                    {
+                        await udp.SendAsync(payload, payload.Length, endpoint);
+                    }
+                    catch
+                    {
+                        // 单网卡广播失败不影响其余网卡
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略瞬时网络异常
+            }
+
+            try
+            {
+                await Task.Delay(3000, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _listener != null)
+        {
+            try
+            {
+                var tcpClient = await _listener.AcceptTcpClientAsync(ct);
+                tcpClient.NoDelay = true;
+                _ = Task.Run(() => HandleClientAsync(tcpClient, ct), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError("LanWebSocketServer.AcceptLoopAsync", ex);
+                try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient tcpClient, CancellationToken ct)
+    {
+        ClientSession? session = null;
+        try
+        {
+            using var _ = tcpClient;
+            using var stream = tcpClient.GetStream();
+
+            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            headerCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+            var request = await TryReadHttpRequestAsync(stream, headerCts.Token);
+            if (request == null)
+            {
+                return;
+            }
+
+            // 1. 流式 HTTP 文件上传：POST /upload（手机 -> 电脑）
+            if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Path.Equals("/upload", StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleFileUploadAsync(stream, request.Headers, ct);
+                return;
+            }
+
+            // 2. 流式 HTTP 文件下载：GET /download/<id>（电脑 -> 手机）
+            if (request.Method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                request.Path.StartsWith("/download/", StringComparison.OrdinalIgnoreCase))
+            {
+                var fileId = request.Path["/download/".Length..].Trim('/');
+                await HandleFileDownloadAsync(stream, request.Headers, fileId, ct);
+                return;
+            }
+
+            // 3. 剪切板同步长连接：GET /clip/ + WebSocket 握手
+            if (!request.Method.Equals("GET", StringComparison.OrdinalIgnoreCase) ||
+                !request.Path.StartsWith("/clip", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteHttpResponseAsync(stream, "404 Not Found", "Not Found", ct);
+                return;
+            }
+
+            if (!await TryCompleteWebSocketHandshakeAsync(stream, request.Headers, headerCts.Token))
+            {
+                return;
+            }
+
+            session = new ClientSession(tcpClient, stream);
+            var authed = false;
+            using var messageBuffer = new MemoryStream();
+            var messageOpcode = -1;
+
+            while (!ct.IsCancellationRequested && session.IsOpen)
+            {
+                var frame = await ReadWebSocketFrameAsync(stream, ct);
+                if (frame == null) break;
+
+                var (fin, opcode, data) = frame.Value;
+
+                switch (opcode)
+                {
+                    case 0x8: // Close
+                        await SendControlFrameAsync(session, 0x8, data, ct);
+                        return;
+
+                    case 0x9: // Ping
+                        await SendControlFrameAsync(session, 0xA, data, ct);
+                        continue;
+
+                    case 0xA: // Pong
+                        continue;
+
+                    case 0x1: // Text
+                    case 0x2: // Binary
+                        if (messageOpcode != -1)
+                        {
+                            await CloseWithCodeAsync(session, 1002, "Unexpected new frame", ct);
+                            return;
+                        }
+                        messageOpcode = opcode;
+                        messageBuffer.SetLength(0);
+                        if (data.Length > MaxWebSocketFrameBytes)
+                        {
+                            await CloseWithCodeAsync(session, 1009, "Message too big", ct);
+                            return;
+                        }
+                        messageBuffer.Write(data, 0, data.Length);
+                        break;
+
+                    case 0x0: // Continuation
+                        if (messageOpcode == -1)
+                        {
+                            await CloseWithCodeAsync(session, 1002, "Unexpected continuation", ct);
+                            return;
+                        }
+                        if (messageBuffer.Length + data.Length > MaxWebSocketFrameBytes)
+                        {
+                            await CloseWithCodeAsync(session, 1009, "Message too big", ct);
+                            return;
+                        }
+                        messageBuffer.Write(data, 0, data.Length);
+                        break;
+
+                    default:
+                        await CloseWithCodeAsync(session, 1002, "Unsupported opcode", ct);
+                        return;
+                }
+
+                if (!fin) continue;
+
+                var payloadBytes = messageBuffer.ToArray();
+                messageBuffer.SetLength(0);
+                messageOpcode = -1;
+
+                var clipFrame = ClipFrame.Deserialize(payloadBytes);
+                if (clipFrame == null) continue;
+
+                if (!authed)
+                {
+                    if (clipFrame.Type == FrameType.Auth &&
+                        Encoding.UTF8.GetString(clipFrame.Payload) == _token)
+                    {
+                        authed = true;
+                        var previous = Interlocked.Exchange(ref _activeSession, session);
+                        if (previous != null && previous != session)
+                        {
+                            previous.Dispose();
+                        }
+                        ConnectionStateChanged?.Invoke(true);
+                    }
+                    else
+                    {
+                        await CloseWithCodeAsync(session, 1008, "Bad Token", ct);
+                        return;
+                    }
+                    continue;
+                }
+
+                if (clipFrame.Type is FrameType.Text or FrameType.Image)
+                {
+                    FrameReceived?.Invoke(clipFrame);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常取消
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            // 客户端正常或网络断开
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("LanWebSocketServer.HandleClientAsync", ex);
+        }
+        finally
+        {
+            if (session != null && Interlocked.CompareExchange(ref _activeSession, null, session) == session)
+            {
+                ConnectionStateChanged?.Invoke(false);
+            }
+            session?.Dispose();
+        }
+    }
+
+    public async Task<bool> OfferFilesToPhoneAsync(IReadOnlyList<string> filePaths)
+    {
+        if (!IsConnected || filePaths.Count == 0) return false;
+
+        var offerItems = new List<object>();
+        var now = DateTime.UtcNow;
+
+        lock (_outgoingLock)
+        {
+            var stale = _outgoingFiles.Where(kv => kv.Value.ExpiresAt < now).Select(kv => kv.Key).ToList();
+            foreach (var key in stale) _outgoingFiles.Remove(key);
+
+            foreach (var rawPath in filePaths)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath)) continue;
+                var info = new FileInfo(rawPath);
+                var id = Guid.NewGuid().ToString("N");
+                _outgoingFiles[id] = new OutgoingFileEntry(info.FullName, now.AddMinutes(30));
+                offerItems.Add(new
+                {
+                    id,
+                    name = info.Name,
+                    size = info.Length,
+                    mime = GuessMimeType(info.Extension)
+                });
+            }
+        }
+
+        if (offerItems.Count == 0) return false;
+
+        var json = JsonSerializer.Serialize(new
+        {
+            batchId = Guid.NewGuid().ToString("N"),
+            files = offerItems
+        });
+        return await SendAsync(ClipFrame.CreateFileOffer(json));
+    }
+
+    private async Task HandleFileDownloadAsync(
+        NetworkStream stream,
+        Dictionary<string, string> headers,
+        string fileId,
+        CancellationToken ct)
+    {
+        if (!headers.TryGetValue("X-ClipBridge-Token", out var reqToken) ||
+            !string.Equals(reqToken.Trim(), _token, StringComparison.Ordinal))
+        {
+            await WriteHttpResponseAsync(stream, "401 Unauthorized", "Invalid token", ct);
+            return;
+        }
+
+        string? filePath = null;
+        lock (_outgoingLock)
+        {
+            if (_outgoingFiles.TryGetValue(fileId, out var entry) && entry.ExpiresAt >= DateTime.UtcNow)
+            {
+                filePath = entry.FullPath;
+            }
+        }
+
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        {
+            await WriteHttpResponseAsync(stream, "404 Not Found", "File not found or expired", ct);
+            return;
+        }
+
+        try
+        {
+            var info = new FileInfo(filePath);
+            var header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                $"Content-Length: {info.Length}\r\n" +
+                "Connection: close\r\n\r\n";
+            var headerBytes = Encoding.ASCII.GetBytes(header);
+            await stream.WriteAsync(headerBytes, ct);
+
+            await using var fs = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                UploadBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            var buffer = new byte[UploadBufferSize];
+            while (true)
+            {
+                int read = await fs.ReadAsync(buffer, ct);
+                if (read <= 0) break;
+                await stream.WriteAsync(buffer.AsMemory(0, read), ct);
+            }
+            await stream.FlushAsync(ct);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            // 客户端取消或断开
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("LanWebSocketServer.HandleFileDownloadAsync", ex);
+        }
+    }
+
+    private static string GuessMimeType(string ext) => ext.ToLowerInvariant() switch
+    {
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".heic" or ".heif" => "image/heic",
+        ".mp4" => "video/mp4",
+        ".mov" => "video/quicktime",
+        ".mkv" => "video/x-matroska",
+        ".mp3" => "audio/mpeg",
+        ".flac" => "audio/flac",
+        ".wav" => "audio/wav",
+        ".pdf" => "application/pdf",
+        ".txt" or ".md" or ".log" => "text/plain",
+        ".zip" => "application/zip",
+        ".apk" => "application/vnd.android.package-archive",
+        _ => "application/octet-stream"
+    };
+
+    private async Task HandleFileUploadAsync(
+        NetworkStream stream,
+        Dictionary<string, string> headers,
+        CancellationToken ct)
+    {
+        if (!headers.TryGetValue("X-ClipBridge-Token", out var reqToken) ||
+            !string.Equals(reqToken.Trim(), _token, StringComparison.Ordinal))
+        {
+            await WriteHttpResponseAsync(stream, "401 Unauthorized", "Invalid token", ct);
+            return;
+        }
+
+        bool isChunked = headers.TryGetValue("Transfer-Encoding", out var te) &&
+                         te.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+
+        long contentLength = -1;
+        if (!isChunked)
+        {
+            if (!headers.TryGetValue("Content-Length", out var lenStr) ||
+                !long.TryParse(lenStr.Trim(), out contentLength) ||
+                contentLength < 0)
+            {
+                await WriteHttpResponseAsync(stream, "411 Length Required", "Missing Content-Length", ct);
+                return;
+            }
+        }
+
+        if (headers.TryGetValue("Expect", out var expect) &&
+            expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+        {
+            var cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+            await stream.WriteAsync(cont, ct);
+            await stream.FlushAsync(ct);
+        }
+
+        headers.TryGetValue("X-File-Name", out var rawName);
+        var sanitizedName = SanitizeFileName(rawName);
+        var saveDir = _getSaveDirectory();
+        if (string.IsNullOrWhiteSpace(saveDir))
+        {
+            saveDir = AppConfig.GetDefaultSaveDirectory();
+        }
+        Directory.CreateDirectory(saveDir);
+
+        string? finalPath = null;
+        FileStream? fileStream = null;
+        var completed = false;
+
+        try
+        {
+            (finalPath, fileStream) = CreateUniqueFileStream(saveDir, sanitizedName);
+
+            if (isChunked)
+            {
+                await CopyChunkedBodyAsync(stream, fileStream, ct);
+            }
+            else
+            {
+                await CopyFixedLengthBodyAsync(stream, fileStream, contentLength, ct);
+            }
+
+            await fileStream.FlushAsync(ct);
+            await fileStream.DisposeAsync();
+            fileStream = null;
+            completed = true;
+
+            await WriteHttpResponseAsync(stream, "200 OK", "OK", ct);
+
+            headers.TryGetValue("X-Batch-Id", out var batchId);
+            int batchIndex = headers.TryGetValue("X-Batch-Index", out var idxStr) && int.TryParse(idxStr, out var idx) ? idx : 0;
+            int batchTotal = headers.TryGetValue("X-Batch-Total", out var totStr) && int.TryParse(totStr, out var tot) ? tot : 1;
+
+            CompleteBatchFile(batchId, batchIndex, batchTotal, finalPath);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("LanWebSocketServer.HandleFileUploadAsync", ex);
+            try { await WriteHttpResponseAsync(stream, "500 Internal Server Error", "Upload failed", ct); } catch { }
+        }
+        finally
+        {
+            if (fileStream != null)
+            {
+                try { await fileStream.DisposeAsync(); } catch { }
+            }
+            if (!completed && !string.IsNullOrEmpty(finalPath))
+            {
+                try { File.Delete(finalPath); } catch { }
+            }
+        }
+    }
+
+    private static async Task CopyFixedLengthBodyAsync(
+        NetworkStream input,
+        FileStream output,
+        long contentLength,
+        CancellationToken ct)
+    {
+        var buffer = new byte[UploadBufferSize];
+        long remaining = contentLength;
+        while (remaining > 0)
+        {
+            int toRead = (int)Math.Min(buffer.Length, remaining);
+            int read = await input.ReadAsync(buffer.AsMemory(0, toRead), ct);
+            if (read == 0)
+            {
+                throw new EndOfStreamException("Client disconnected before upload completed.");
+            }
+            await output.WriteAsync(buffer.AsMemory(0, read), ct);
+            remaining -= read;
+        }
+    }
+
+    private static async Task CopyChunkedBodyAsync(
+        NetworkStream input,
+        FileStream output,
+        CancellationToken ct)
+    {
+        var buffer = new byte[UploadBufferSize];
+        while (true)
+        {
+            var sizeLine = await ReadAsciiLineAsync(input, ct)
+                ?? throw new EndOfStreamException("Unexpected EOF reading chunk size.");
+            var semi = sizeLine.IndexOf(';');
+            var hex = (semi >= 0 ? sizeLine[..semi] : sizeLine).Trim();
+            if (!long.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out long chunkSize) || chunkSize < 0)
+            {
+                throw new InvalidDataException($"Invalid chunk size: {sizeLine}");
+            }
+
+            if (chunkSize == 0)
+            {
+                // 跳过尾部 CRLF 及可选 trailer headers
+                while (true)
+                {
+                    var trailer = await ReadAsciiLineAsync(input, ct);
+                    if (string.IsNullOrEmpty(trailer)) break;
+                }
+                break;
+            }
+
+            long remaining = chunkSize;
+            while (remaining > 0)
+            {
+                int toRead = (int)Math.Min(buffer.Length, remaining);
+                int read = await input.ReadAsync(buffer.AsMemory(0, toRead), ct);
+                if (read == 0) throw new EndOfStreamException("Unexpected EOF inside chunk.");
+                await output.WriteAsync(buffer.AsMemory(0, read), ct);
+                remaining -= read;
+            }
+
+            // 读取块末尾的 \r\n
+            var crlf = new byte[2];
+            if (!await ReadExactAsync(input, crlf, ct))
+            {
+                throw new EndOfStreamException("Unexpected EOF after chunk.");
+            }
+        }
+    }
+
+    private static async Task<string?> ReadAsciiLineAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var bytes = new List<byte>(64);
+        var one = new byte[1];
+        while (bytes.Count < 4096)
+        {
+            int read = await stream.ReadAsync(one.AsMemory(0, 1), ct);
+            if (read == 0) return null;
+            if (one[0] == '\n')
+            {
+                if (bytes.Count > 0 && bytes[^1] == '\r')
+                {
+                    bytes.RemoveAt(bytes.Count - 1);
+                }
+                return Encoding.ASCII.GetString(bytes.ToArray());
+            }
+            bytes.Add(one[0]);
+        }
+        throw new InvalidDataException("HTTP line too long.");
+    }
+
+    private (string Path, FileStream Stream) CreateUniqueFileStream(string saveDir, string sanitizedName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(sanitizedName);
+        var ext = Path.GetExtension(sanitizedName);
+        if (string.IsNullOrWhiteSpace(stem))
+        {
+            stem = "shared_file";
+        }
+
+        lock (_fileLock)
+        {
+            for (int i = 0; i < 10000; i++)
+            {
+                var fileName = i == 0 ? $"{stem}{ext}" : $"{stem} ({i}){ext}";
+                var fullPath = Path.Combine(saveDir, fileName);
+                if (File.Exists(fullPath)) continue;
+
+                try
+                {
+                    var fs = new FileStream(
+                        fullPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        UploadBufferSize,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    return (fullPath, fs);
+                }
+                catch (IOException)
+                {
+                    // 并发冲突，递增序号重试
+                }
+            }
+        }
+
+        throw new IOException("无法在保存目录中创建不重名的目标文件");
+    }
+
+    private static string SanitizeFileName(string? rawHeader)
+    {
+        var decoded = string.Empty;
+        if (!string.IsNullOrWhiteSpace(rawHeader))
+        {
+            try
+            {
+                decoded = Uri.UnescapeDataString(rawHeader.Trim());
+            }
+            catch
+            {
+                decoded = rawHeader.Trim();
+            }
+        }
+
+        // 防路径穿越：只取最后一级文件名，剔除目录分隔符
+        var lastSlash = Math.Max(decoded.LastIndexOf('/'), decoded.LastIndexOf('\\'));
+        if (lastSlash >= 0)
+        {
+            decoded = decoded[(lastSlash + 1)..];
+        }
+
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(decoded.Length);
+        foreach (var ch in decoded)
+        {
+            sb.Append(Array.IndexOf(invalidChars, ch) >= 0 || char.IsControl(ch) ? '_' : ch);
+        }
+
+        var cleaned = sb.ToString().Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(cleaned) || cleaned is "." or "..")
+        {
+            return $"shared_{DateTime.Now:yyyyMMdd_HHmmss}.bin";
+        }
+
+        return cleaned.Length > 180 ? cleaned[..180] : cleaned;
+    }
+
+    private void CompleteBatchFile(string? batchId, int batchIndex, int batchTotal, string filePath)
+    {
+        if (batchTotal <= 1 || string.IsNullOrWhiteSpace(batchId))
+        {
+            FilesReceived?.Invoke(new[] { filePath });
+            return;
+        }
+
+        List<string>? readyFiles = null;
+        lock (_batchLock)
+        {
+            // 清理超过 30 分钟的陈旧未完成批次
+            var expireCutoff = DateTime.UtcNow.AddMinutes(-30);
+            var staleKeys = _batches.Where(kv => kv.Value.UpdatedAt < expireCutoff).Select(kv => kv.Key).ToList();
+            foreach (var key in staleKeys) _batches.Remove(key);
+
+            if (!_batches.TryGetValue(batchId, out var batch))
+            {
+                batch = new UploadBatch(batchTotal);
+                _batches[batchId] = batch;
+            }
+
+            batch.UpdatedAt = DateTime.UtcNow;
+            batch.Items.Add((batchIndex, filePath));
+
+            if (batch.Items.Count >= batch.Total)
+            {
+                readyFiles = batch.Items.OrderBy(x => x.Index).Select(x => x.Path).ToList();
+                _batches.Remove(batchId);
+            }
+        }
+
+        if (readyFiles is { Count: > 0 })
+        {
+            FilesReceived?.Invoke(readyFiles);
+        }
+    }
+
+    private static async Task<HttpRequestHead?> TryReadHttpRequestAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var headerBytes = new List<byte>(1024);
+        var single = new byte[1];
+        const int maxHeaderBytes = 16 * 1024;
+
+        while (headerBytes.Count < maxHeaderBytes)
+        {
+            int read = await stream.ReadAsync(single.AsMemory(0, 1), ct);
+            if (read == 0) return null;
+            headerBytes.Add(single[0]);
+
+            int count = headerBytes.Count;
+            if (count >= 4 &&
+                headerBytes[count - 4] == '\r' &&
+                headerBytes[count - 3] == '\n' &&
+                headerBytes[count - 2] == '\r' &&
+                headerBytes[count - 1] == '\n')
+            {
+                break;
+            }
+        }
+
+        if (headerBytes.Count >= maxHeaderBytes) return null;
+
+        var requestText = Encoding.ASCII.GetString(headerBytes.ToArray());
+        var lines = requestText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0) return null;
+
+        var parts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2) return null;
+
+        var method = parts[0];
+        var rawTarget = parts[1];
+        var queryIdx = rawTarget.IndexOf('?');
+        var path = queryIdx >= 0 ? rawTarget[..queryIdx] : rawTarget;
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            var idx = lines[i].IndexOf(':');
+            if (idx <= 0) continue;
+            var name = lines[i][..idx].Trim();
+            var value = lines[i][(idx + 1)..].Trim();
+            headers[name] = value;
+        }
+
+        return new HttpRequestHead(method, path, headers);
+    }
+
+    private static async Task<bool> TryCompleteWebSocketHandshakeAsync(
+        NetworkStream stream,
+        Dictionary<string, string> headers,
+        CancellationToken ct)
+    {
+        var hasUpgrade = headers.TryGetValue("Upgrade", out var upgrade) &&
+                         upgrade.Contains("websocket", StringComparison.OrdinalIgnoreCase);
+        var hasConnectionUpgrade = headers.TryGetValue("Connection", out var conn) &&
+                                   conn.Contains("upgrade", StringComparison.OrdinalIgnoreCase);
+        headers.TryGetValue("Sec-WebSocket-Key", out var secWebSocketKey);
+
+        if (!hasUpgrade || !hasConnectionUpgrade || string.IsNullOrEmpty(secWebSocketKey))
+        {
+            await WriteHttpResponseAsync(stream, "400 Bad Request", "Bad WebSocket Request", ct);
+            return false;
+        }
+
+        var acceptRaw = Encoding.ASCII.GetBytes(secWebSocketKey + WebSocketGuid);
+        var acceptKey = Convert.ToBase64String(SHA1.HashData(acceptRaw));
+        var response =
+            "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            $"Sec-WebSocket-Accept: {acceptKey}\r\n\r\n";
+
+        var responseBytes = Encoding.ASCII.GetBytes(response);
+        await stream.WriteAsync(responseBytes, ct);
+        await stream.FlushAsync(ct);
+        return true;
+    }
+
+    private static async Task WriteHttpResponseAsync(
+        NetworkStream stream,
+        string status,
+        string body,
+        CancellationToken ct)
+    {
+        var bodyBytes = Encoding.UTF8.GetBytes(body);
+        var header =
+            $"HTTP/1.1 {status}\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            $"Content-Length: {bodyBytes.Length}\r\n" +
+            "Connection: close\r\n\r\n";
+        var headerBytes = Encoding.ASCII.GetBytes(header);
+        await stream.WriteAsync(headerBytes, ct);
+        if (bodyBytes.Length > 0)
+        {
+            await stream.WriteAsync(bodyBytes, ct);
+        }
+        await stream.FlushAsync(ct);
+    }
+
+    private static async Task<(bool fin, int opcode, byte[] payload)?> ReadWebSocketFrameAsync(
+        NetworkStream stream,
+        CancellationToken ct)
+    {
+        var header = new byte[2];
+        if (!await ReadExactAsync(stream, header, ct)) return null;
+
+        bool fin = (header[0] & 0x80) != 0;
+        int opcode = header[0] & 0x0F;
+        bool masked = (header[1] & 0x80) != 0;
+        ulong payloadLen = (ulong)(header[1] & 0x7F);
+
+        if (payloadLen == 126)
+        {
+            var ext = new byte[2];
+            if (!await ReadExactAsync(stream, ext, ct)) return null;
+            payloadLen = BinaryPrimitives.ReadUInt16BigEndian(ext);
+        }
+        else if (payloadLen == 127)
+        {
+            var ext = new byte[8];
+            if (!await ReadExactAsync(stream, ext, ct)) return null;
+            payloadLen = BinaryPrimitives.ReadUInt64BigEndian(ext);
+        }
+
+        if (payloadLen > MaxWebSocketFrameBytes)
+        {
+            return (true, 0x8, BuildClosePayload(1009, "Frame too large"));
+        }
+
+        byte[]? maskKey = null;
+        if (masked)
+        {
+            maskKey = new byte[4];
+            if (!await ReadExactAsync(stream, maskKey, ct)) return null;
+        }
+
+        var payload = payloadLen == 0 ? Array.Empty<byte>() : new byte[(int)payloadLen];
+        if (payload.Length > 0 && !await ReadExactAsync(stream, payload, ct)) return null;
+
+        if (masked && maskKey != null)
+        {
+            for (int i = 0; i < payload.Length; i++)
+            {
+                payload[i] ^= maskKey[i & 3];
+            }
+        }
+
+        return (fin, opcode, payload);
+    }
+
+    private static async Task<bool> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), ct);
+            if (read == 0) return false;
+            offset += read;
+        }
+        return true;
+    }
+
+    private async Task SendControlFrameAsync(ClientSession session, byte opcode, byte[] payload, CancellationToken ct)
+    {
+        if (!session.IsOpen) return;
+        var trimmed = payload.Length > 125 ? payload[..125] : payload;
+        await SendRawFrameAsync(session, opcode, trimmed, ct);
+    }
+
+    private async Task CloseWithCodeAsync(ClientSession session, ushort code, string reason, CancellationToken ct)
+    {
+        try
+        {
+            await SendControlFrameAsync(session, 0x8, BuildClosePayload(code, reason), ct);
+        }
+        catch
+        {
+            // 忽略关闭握手时的发送异常
+        }
+    }
+
+    private static byte[] BuildClosePayload(ushort code, string reason)
+    {
+        var reasonBytes = Encoding.UTF8.GetBytes(reason);
+        var maxReason = Math.Min(reasonBytes.Length, 123);
+        var buf = new byte[2 + maxReason];
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, 2), code);
+        if (maxReason > 0)
+        {
+            Buffer.BlockCopy(reasonBytes, 0, buf, 2, maxReason);
+        }
+        return buf;
+    }
+
+    private async Task SendRawFrameAsync(ClientSession session, byte opcode, byte[] payload, CancellationToken ct)
+    {
+        await _sendLock.WaitAsync(ct);
+        try
+        {
+            if (!session.IsOpen) return;
+
+            int headerLen = payload.Length switch
+            {
+                <= 125 => 2,
+                <= 65535 => 4,
+                _ => 10
+            };
+
+            var frame = new byte[headerLen + payload.Length];
+            frame[0] = (byte)(0x80 | (opcode & 0x0F));
+
+            if (payload.Length <= 125)
+            {
+                frame[1] = (byte)payload.Length;
+            }
+            else if (payload.Length <= 65535)
+            {
+                frame[1] = 126;
+                BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(2, 2), (ushort)payload.Length);
+            }
+            else
+            {
+                frame[1] = 127;
+                BinaryPrimitives.WriteUInt64BigEndian(frame.AsSpan(2, 8), (ulong)payload.Length);
+            }
+
+            if (payload.Length > 0)
+            {
+                Buffer.BlockCopy(payload, 0, frame, headerLen, payload.Length);
+            }
+
+            await session.Stream.WriteAsync(frame, ct);
+            await session.Stream.FlushAsync(ct);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    public async Task<bool> SendAsync(ClipFrame frame)
+    {
+        var session = _activeSession;
+        if (session == null || !session.IsOpen) return false;
+
+        try
+        {
+            var data = frame.Serialize();
+            await SendRawFrameAsync(session, 0x2, data, _cts.Token);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("LanWebSocketServer.SendAsync", ex);
+            return false;
+        }
+    }
+
+    public static List<string> GetLocalIPv4Addresses()
+    {
+        var list = new List<string>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.IsLoopback(ua.Address))
+                    {
+                        list.Add(ua.Address.ToString());
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 回退到 DNS 主机解析
+        }
+
+        if (list.Count == 0)
+        {
+            try
+            {
+                foreach (var ip in Dns.GetHostEntry(Dns.GetHostName()).AddressList)
+                {
+                    if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    {
+                        list.Add(ip.ToString());
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略网络枚举异常
+            }
+        }
+
+        return list.Distinct().ToList();
+    }
+
+    private static List<IPEndPoint> GetBroadcastEndpoints()
+    {
+        var endpoints = new List<IPEndPoint> { new(IPAddress.Broadcast, DiscoveryPort) };
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork ||
+                        IPAddress.IsLoopback(ua.Address))
+                    {
+                        continue;
+                    }
+
+                    var ipBytes = ua.Address.GetAddressBytes();
+                    var maskBytes = ua.IPv4Mask?.GetAddressBytes();
+                    if (maskBytes == null || maskBytes.Length != 4) continue;
+
+                    var broadcastBytes = new byte[4];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        broadcastBytes[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
+                    }
+                    var directed = new IPAddress(broadcastBytes);
+                    if (!directed.Equals(IPAddress.Broadcast))
+                    {
+                        endpoints.Add(new IPEndPoint(directed, DiscoveryPort));
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 至少保留全局广播地址
+        }
+
+        return endpoints;
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        try { _listener?.Stop(); } catch { }
+        _activeSession?.Dispose();
+    }
+
+    private sealed record HttpRequestHead(string Method, string Path, Dictionary<string, string> Headers);
+
+    private sealed record OutgoingFileEntry(string FullPath, DateTime ExpiresAt);
+
+    private sealed class UploadBatch(int total)
+    {
+        public int Total { get; } = total;
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+        public List<(int Index, string Path)> Items { get; } = new();
+    }
+
+    private sealed class ClientSession(TcpClient client, NetworkStream stream) : IDisposable
+    {
+        private int _disposed;
+        public NetworkStream Stream { get; } = stream;
+        public bool IsOpen => Volatile.Read(ref _disposed) == 0 && client.Connected;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { Stream.Dispose(); } catch { }
+            try { client.Dispose(); } catch { }
+        }
+    }
+}

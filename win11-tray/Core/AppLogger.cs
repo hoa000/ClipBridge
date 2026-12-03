@@ -1,0 +1,43 @@
+namespace ClipBridge.Win.Core;
+
+public static class AppLogger
+{
+    private static readonly object FileLock = new();
+
+    public static string LogFilePath
+    {
+        get
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "ClipBridge");
+            return Path.Combine(dir, "error.log");
+        }
+    }
+
+    public static void LogError(string context, Exception? ex)
+    {
+        try
+        {
+            var path = LogFilePath;
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var message = ex == null
+                ? $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{context}] Unknown error{Environment.NewLine}"
+                : $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{context}] {ex}{Environment.NewLine}";
+
+            lock (FileLock)
+            {
+                File.AppendAllText(path, message);
+            }
+        }
+        catch
+        {
+            // 日志写入失败不再抛出二次异常
+        }
+    }
+}
