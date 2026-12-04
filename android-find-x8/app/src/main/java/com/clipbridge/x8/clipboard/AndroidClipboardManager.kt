@@ -152,13 +152,18 @@ class AndroidClipboardManager(
     }
 
     private fun extractFullText(clip: ClipData): String {
+        val isTextMime = clip.description.hasMimeType("text/*")
         val sb = StringBuilder()
         for (i in 0 until clip.itemCount) {
             val item = clip.getItemAt(i) ?: continue
-            val part = try {
-                item.coerceToText(context)
-            } catch (_: Exception) {
-                item.text
+            val part: CharSequence? = when {
+                !item.text.isNullOrEmpty() -> item.text
+                item.uri != null && isTextMime -> try {
+                    item.coerceToText(context)
+                } catch (_: Exception) {
+                    null
+                }
+                else -> null
             }
             if (!part.isNullOrEmpty()) {
                 sb.append(part)
