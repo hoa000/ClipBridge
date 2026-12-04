@@ -2,6 +2,7 @@ package com.clipbridge.x8.service
 
 import android.app.Service
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
@@ -30,6 +31,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.OutputStream
 import java.util.UUID
 
 data class SyncUiState(
@@ -79,7 +81,7 @@ class ClipSyncService : Service() {
         }
 
         fun notifyShareFailed(reason: String) {
-            instance?.showFluidCloudEvent("未分享", reason)
+            instance?.showFluidCloudEvent("未分享", reason, holdMs = 6500L, alert = true)
         }
     }
 
@@ -104,6 +106,9 @@ class ClipSyncService : Service() {
     @Volatile
     private var isServiceDestroyed = false
 
+    private val btReceiveLock = Any()
+    private var btReceiveSession: BtReceiveSession? = null
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -118,11 +123,18 @@ class ClipSyncService : Service() {
                 if (isServiceDestroyed) return@LanDiscoveryAndWs
                 lanConnectedFlag = connected
                 if (connected) {
+                    if (manualIp.isBlank() && !ip.isNullOrBlank()) {
+                        manualIp = ip
+                        getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("manual_ip", ip)
+                            .apply()
+                    }
                     bt.disconnect() // Wi-Fi 恢复后自动退出蓝牙兜底
                     if (!isUploading) {
                         publishState(
-                            capsule = "已连接",
-                            uiDetail = "局域网已连接 ($ip) · 文本+10MB图片",
+                            capsule = "局域网",
+                            uiDetail = "剪切板支持文本及10MB以内图片（超长文本请长按粘贴），其余请走系统分享",
                             notifDetail = "",
                             force = true
                         )
@@ -145,11 +157,14 @@ class ClipSyncService : Service() {
             onStateChanged = { connected ->
                 if (isServiceDestroyed) return@BluetoothSppClient
                 btConnectedFlag = connected
+                if (!connected) {
+                    abortBtReceiveIfActive("蓝牙连接已断开")
+                }
                 if (!isUploading) {
                     if (connected && !lan.isConnected) {
                         publishState(
-                            capsule = "已连接",
-                            uiDetail = "蓝牙兜底已连接 · 仅同步纯文本",
+                            capsule = "蓝牙",
+                            uiDetail = "剪切板仅支持纯文本（超长文本请长按粘贴），图片及其他内容请走系统分享",
                             notifDetail = "",
                             force = true
                         )
@@ -163,7 +178,9 @@ class ClipSyncService : Service() {
                     }
                 }
             },
-            onFrameReceived = { frame -> handleRemoteClip(frame) }
+            onFrameReceived = { frame ->
+                if (!isServiceDestroyed) handleRemoteClip(frame)
+            }
         )
     }
 
@@ -173,9 +190,9 @@ class ClipSyncService : Service() {
                 val uris = extractClipDataUris(intent)
                 if (uris.isEmpty()) return START_STICKY
 
-                if (!lan.isConnected || lan.connectedIp == null) {
-                    showFluidCloudEvent("未分享", "文件传输需连接同一 Wi-Fi")
-                    showToast("文件传输需连接同一 Wi-Fi")
+                if (!lan.isConnected && !bt.isConnected) {
+                    showFluidCloudEvent("未分享", "未连接到 Win11 电脑（局域网与蓝牙均未连接）", holdMs = 6500L, alert = true)
+                    showToast("请先启动同步并连接 Win11 电脑")
                     return START_STICKY
                 }
 
@@ -194,10 +211,15 @@ class ClipSyncService : Service() {
             }
         }
 
-        token = intent?.getStringExtra(EXTRA_TOKEN).orEmpty()
-        manualIp = intent?.getStringExtra(EXTRA_MANUAL_IP).orEmpty()
-        btMac = intent?.getStringExtra(EXTRA_BT_MAC).orEmpty()
-        fluidCloudEnabled = intent?.getBooleanExtra(EXTRA_FLUID_CLOUD, true) ?: true
+        val prefs = getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
+        token = intent?.getStringExtra(EXTRA_TOKEN) ?: prefs.getString("token", "").orEmpty()
+        manualIp = intent?.getStringExtra(EXTRA_MANUAL_IP) ?: prefs.getString("manual_ip", "").orEmpty()
+        btMac = intent?.getStringExtra(EXTRA_BT_MAC) ?: prefs.getString("bt_mac", "").orEmpty()
+        fluidCloudEnabled = if (intent != null && intent.hasExtra(EXTRA_FLUID_CLOUD)) {
+            intent.getBooleanExtra(EXTRA_FLUID_CLOUD, true)
+        } else {
+            prefs.getBoolean("fluid_cloud", true)
+        }
 
         val initNotification = notifier.buildNotification(
             capsuleText = "待连接",
@@ -283,7 +305,12 @@ class ClipSyncService : Service() {
             val preview = text.replace('\n', ' ').take(18)
             showFluidCloudEvent("已分享", "已分享文字到电脑：$preview")
         } else {
-            showFluidCloudEvent("未分享", "未连接电脑，文字分享未送达")
+            val reason = if (!lan.isConnected && !bt.isConnected) {
+                "未连接到 Win11 电脑（局域网与蓝牙均未连接）"
+            } else {
+                "发送通道异常，文字未能送达电脑"
+            }
+            showFluidCloudEvent("未分享", reason, holdMs = 6500L, alert = true)
         }
     }
 
@@ -300,9 +327,11 @@ class ClipSyncService : Service() {
         uploadMutex.withLock {
             val ip = lan.connectedIp
             val port = lan.connectedPort
-            if (!lan.isConnected || ip == null) {
-                showFluidCloudEvent("未分享", "文件传输需连接同一 Wi-Fi")
-                showToast("文件传输需连接同一 Wi-Fi")
+            val useLan = lan.isConnected && ip != null
+            val useBt = !useLan && bt.isConnected
+            if (!useLan && !useBt) {
+                showFluidCloudEvent("未分享", "未连接到 Win11 电脑（局域网与蓝牙均未连接）", holdMs = 6500L, alert = true)
+                showToast("请先启动同步并连接 Win11 电脑")
                 return
             }
 
@@ -326,28 +355,52 @@ class ClipSyncService : Service() {
                     } else {
                         ((index * 100) / totalCount).coerceIn(0, 99)
                     }
-                    emitUploadProgress(meta.name, index, totalCount, initPct, force = true)
+                    emitUploadProgress(meta.name, index, totalCount, initPct, viaBluetooth = useBt, force = true)
 
-                    val result = lan.uploadFile(
-                        context = this@ClipSyncService,
-                        uri = meta.uri,
-                        fileName = meta.name,
-                        fileSize = meta.size,
-                        ip = ip,
-                        port = port,
-                        token = token,
-                        batchId = batchId,
-                        batchIndex = index,
-                        batchTotal = totalCount,
-                        onProgress = { sentBytes, fileSize ->
-                            val pct = when {
-                                totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
-                                fileSize > 0L -> ((sentBytes * 100L) / fileSize).toInt()
-                                else -> ((index * 100) / totalCount)
-                            }.coerceIn(0, 100)
-                            emitUploadProgress(meta.name, index, totalCount, pct, force = false)
-                        }
-                    )
+                    val result = if (useLan && ip != null) {
+                        lan.uploadFile(
+                            context = this@ClipSyncService,
+                            uri = meta.uri,
+                            fileName = meta.name,
+                            fileSize = meta.size,
+                            ip = ip,
+                            port = port,
+                            token = token,
+                            batchId = batchId,
+                            batchIndex = index,
+                            batchTotal = totalCount,
+                            onProgress = { sentBytes, fileSize ->
+                                val pct = when {
+                                    totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
+                                    fileSize > 0L -> ((sentBytes * 100L) / fileSize).toInt()
+                                    else -> ((index * 100) / totalCount)
+                                }.coerceIn(0, 100)
+                                emitUploadProgress(meta.name, index, totalCount, pct, viaBluetooth = false, force = false)
+                            }
+                        )
+                    } else {
+                        val mime = contentResolver.getType(meta.uri)?.takeIf { it.isNotBlank() }
+                            ?: "application/octet-stream"
+                        bt.sendFile(
+                            context = this@ClipSyncService,
+                            uri = meta.uri,
+                            transferId = UUID.randomUUID().toString(),
+                            batchId = batchId,
+                            batchIndex = index,
+                            batchTotal = totalCount,
+                            fileName = meta.name,
+                            fileSize = meta.size,
+                            mime = mime,
+                            onProgress = { sentBytes, fileSize ->
+                                val pct = when {
+                                    totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
+                                    fileSize > 0L -> ((sentBytes * 100L) / fileSize).toInt()
+                                    else -> ((index * 100) / totalCount)
+                                }.coerceIn(0, 100)
+                                emitUploadProgress(meta.name, index, totalCount, pct, viaBluetooth = true, force = false)
+                            }
+                        )
+                    }
 
                     if (result.isFailure) {
                         errorMsg = result.exceptionOrNull()?.message ?: "传输中断"
@@ -359,7 +412,7 @@ class ClipSyncService : Service() {
                     }
                 }
                 if (errorMsg == null) {
-                    emitUploadProgress(items.last().name, totalCount - 1, totalCount, 100, force = true)
+                    emitUploadProgress(items.last().name, totalCount - 1, totalCount, 100, viaBluetooth = useBt, force = true)
                     delay(250L)
                 }
             } finally {
@@ -368,14 +421,16 @@ class ClipSyncService : Service() {
             }
 
             if (errorMsg == null) {
+                val viaTag = if (useBt) "（蓝牙）" else ""
                 val detail = if (totalCount == 1) {
-                    "已分享「${items[0].name}」到电脑，可直接 Ctrl+V"
+                    "已分享「${items[0].name}」到电脑$viaTag，可直接 Ctrl+V"
                 } else {
-                    "已分享 $totalCount 个文件到电脑，可直接 Ctrl+V"
+                    "已分享 $totalCount 个文件到电脑$viaTag，可直接 Ctrl+V"
                 }
                 showFluidCloudEvent("已分享", detail)
             } else {
-                showFluidCloudEvent("未分享", "文件发送失败：$errorMsg")
+                val channel = if (useBt) "蓝牙" else "局域网"
+                showFluidCloudEvent("未分享", "文件发送失败（$channel）：$errorMsg", holdMs = 6500L, alert = true)
             }
         }
     }
@@ -385,6 +440,7 @@ class ClipSyncService : Service() {
         index: Int,
         totalCount: Int,
         percent: Int,
+        viaBluetooth: Boolean,
         force: Boolean
     ) {
         val pct = percent.coerceIn(0, 100)
@@ -394,10 +450,15 @@ class ClipSyncService : Service() {
             pct < 100 -> "\u2007\u2007$pct%"
             else -> "\u2007100%"
         }
-        val detail = if (totalCount == 1) {
+        val baseDetail = if (totalCount == 1) {
             "正在发送 $fileName ($pct%)"
         } else {
             "[${index + 1}/$totalCount] $fileName · $pct%"
+        }
+        val detail = if (viaBluetooth) {
+            "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi）· $baseDetail"
+        } else {
+            baseDetail
         }
         if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force)) {
             _state.value = SyncUiState(true, "$pct%", detail)
@@ -407,7 +468,8 @@ class ClipSyncService : Service() {
     private fun showFluidCloudEvent(
         capsule: String,
         detail: String,
-        holdMs: Long = 5000L
+        holdMs: Long = 5000L,
+        alert: Boolean = false
     ) {
         if (isUploading || isServiceDestroyed) return
         restoreJob?.cancel()
@@ -415,7 +477,8 @@ class ClipSyncService : Service() {
             capsule = capsule,
             uiDetail = detail,
             notifDetail = detail,
-            force = true
+            force = true,
+            alert = alert
         )
         restoreJob = scope.launch {
             delay(holdMs)
@@ -430,16 +493,16 @@ class ClipSyncService : Service() {
         when {
             lan.isConnected && ip != null -> {
                 publishState(
-                    capsule = "已连接",
-                    uiDetail = "局域网已连接 ($ip) · 文本+10MB图片",
+                    capsule = "局域网",
+                    uiDetail = "剪切板支持文本及10MB以内图片（超长文本请长按粘贴），其余请走系统分享",
                     notifDetail = "",
                     force = true
                 )
             }
             bt.isConnected -> {
                 publishState(
-                    capsule = "已连接",
-                    uiDetail = "蓝牙兜底已连接 · 仅同步纯文本",
+                    capsule = "蓝牙",
+                    uiDetail = "剪切板仅支持纯文本（超长文本请长按粘贴），图片及其他内容请走系统分享",
                     notifDetail = "",
                     force = true
                 )
@@ -556,15 +619,201 @@ class ClipSyncService : Service() {
     }
 
     private fun handleRemoteClip(frame: ClipFrame) {
-        if (frame.type == FrameType.FILE_OFFER) {
-            scope.launch { downloadOfferedFiles(frame) }
-            return
+        when (frame.type) {
+            FrameType.FILE_OFFER -> {
+                scope.launch { downloadOfferedFiles(frame) }
+                return
+            }
+            FrameType.FILE_START -> {
+                handleBtFileStart(frame)
+                return
+            }
+            FrameType.FILE_CHUNK -> {
+                handleBtFileChunk(frame)
+                return
+            }
+            FrameType.FILE_END -> {
+                handleBtFileEnd()
+                return
+            }
+            FrameType.FILE_ABORT -> {
+                abortBtReceiveIfActive("电脑端已取消传输")
+                return
+            }
+            else -> Unit
         }
 
         scope.launch(Dispatchers.Main) {
             clipboard.applyRemoteFrame(frame)
             val desc = if (frame.type == FrameType.IMAGE) "已从电脑接收图片" else "已从电脑接收文字"
             showFluidCloudEvent("已接收", desc)
+        }
+    }
+
+    private fun handleBtFileStart(frame: ClipFrame) {
+        synchronized(btReceiveLock) {
+            cleanupBtReceiveSessionLocked(deletePending = true)
+            try {
+                val obj = JSONObject(frame.payload.toString(Charsets.UTF_8))
+                val transferId = obj.optString("transferId")
+                val batchId = obj.optString("batchId")
+                val batchIndex = obj.optInt("batchIndex", 0)
+                val batchTotal = obj.optInt("batchTotal", 1).coerceAtLeast(1)
+                val fileName = obj.optString("name").ifBlank { "bt_file_${batchIndex + 1}.bin" }
+                val fileSize = obj.optLong("size", -1L)
+                val mime = obj.optString("mime").ifBlank { "application/octet-stream" }
+
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipBridge")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val targetUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("无法创建保存文件：$fileName")
+                val out = contentResolver.openOutputStream(targetUri)
+                    ?: run {
+                        try { contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
+                        throw IllegalStateException("无法打开写入流")
+                    }
+
+                restoreJob?.cancel()
+                isUploading = true
+                notifier.resetProgress()
+
+                btReceiveSession = BtReceiveSession(
+                    transferId = transferId,
+                    batchId = batchId,
+                    batchIndex = batchIndex,
+                    batchTotal = batchTotal,
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    targetUri = targetUri,
+                    outputStream = out
+                )
+
+                val initPct = if (fileSize > 0L) 0 else ((batchIndex * 100) / batchTotal).coerceIn(0, 99)
+                emitTransferProgress(
+                    verb = "正在接收",
+                    fileName = fileName,
+                    index = batchIndex,
+                    totalCount = batchTotal,
+                    percent = initPct,
+                    viaBluetooth = true,
+                    force = true
+                )
+            } catch (e: Exception) {
+                isUploading = false
+                notifier.resetProgress()
+                showFluidCloudEvent("未接收", "蓝牙接收初始化失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    private fun handleBtFileChunk(frame: ClipFrame) {
+        synchronized(btReceiveLock) {
+            val session = btReceiveSession ?: return
+            try {
+                if (frame.payload.isNotEmpty()) {
+                    session.outputStream.write(frame.payload)
+                    session.receivedBytes += frame.payload.size
+                }
+                val pct = if (session.fileSize > 0L) {
+                    ((session.receivedBytes * 100L) / session.fileSize).toInt().coerceIn(0, 100)
+                } else {
+                    ((session.batchIndex * 100) / session.batchTotal).coerceIn(0, 99)
+                }
+                emitTransferProgress(
+                    verb = "正在接收",
+                    fileName = session.fileName,
+                    index = session.batchIndex,
+                    totalCount = session.batchTotal,
+                    percent = pct,
+                    viaBluetooth = true,
+                    force = false
+                )
+            } catch (e: Exception) {
+                cleanupBtReceiveSessionLocked(deletePending = true)
+                isUploading = false
+                notifier.resetProgress()
+                showFluidCloudEvent("未接收", "蓝牙写入失败：${e.message ?: "存储异常"}")
+            }
+        }
+    }
+
+    private fun handleBtFileEnd() {
+        var finishedName: String? = null
+        var finishedTotal = 1
+        var isBatchDone = false
+
+        synchronized(btReceiveLock) {
+            val session = btReceiveSession ?: return
+            btReceiveSession = null
+            try {
+                session.outputStream.flush()
+                session.outputStream.close()
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(session.targetUri, doneValues, null, null)
+                finishedName = session.fileName
+                finishedTotal = session.batchTotal
+                isBatchDone = session.batchIndex + 1 >= session.batchTotal
+                emitTransferProgress(
+                    verb = "正在接收",
+                    fileName = session.fileName,
+                    index = session.batchIndex,
+                    totalCount = session.batchTotal,
+                    percent = 100,
+                    viaBluetooth = true,
+                    force = true
+                )
+            } catch (e: Exception) {
+                try { session.outputStream.close() } catch (_: Exception) {}
+                try { contentResolver.delete(session.targetUri, null, null) } catch (_: Exception) {}
+                isUploading = false
+                notifier.resetProgress()
+                showFluidCloudEvent("未接收", "蓝牙保存失败：${e.message ?: "存储异常"}")
+                return
+            }
+
+            if (isBatchDone) {
+                isUploading = false
+                notifier.resetProgress()
+            }
+        }
+
+        if (isBatchDone && finishedName != null) {
+            val detail = if (finishedTotal == 1) {
+                "已接收「$finishedName」（蓝牙）到 Download/ClipBridge"
+            } else {
+                "已接收 $finishedTotal 个文件（蓝牙）到 Download/ClipBridge"
+            }
+            showFluidCloudEvent("已接收", detail)
+        }
+    }
+
+    private fun abortBtReceiveIfActive(reason: String) {
+        val hadActive: Boolean
+        synchronized(btReceiveLock) {
+            hadActive = btReceiveSession != null
+            cleanupBtReceiveSessionLocked(deletePending = true)
+            if (hadActive) {
+                isUploading = false
+                notifier.resetProgress()
+            }
+        }
+        if (hadActive && !isServiceDestroyed) {
+            showFluidCloudEvent("未接收", "蓝牙文件接收中断：$reason", holdMs = 6500L, alert = true)
+        }
+    }
+
+    private fun cleanupBtReceiveSessionLocked(deletePending: Boolean) {
+        val session = btReceiveSession ?: return
+        btReceiveSession = null
+        try { session.outputStream.close() } catch (_: Exception) {}
+        if (deletePending) {
+            try { contentResolver.delete(session.targetUri, null, null) } catch (_: Exception) {}
         }
     }
 
@@ -670,7 +919,7 @@ class ClipSyncService : Service() {
                 }
                 showFluidCloudEvent("已接收", detail)
             } else {
-                showFluidCloudEvent("未接收", "接收失败：$errorMsg")
+                showFluidCloudEvent("未接收", "接收失败：$errorMsg", holdMs = 6500L, alert = true)
             }
         }
     }
@@ -702,6 +951,7 @@ class ClipSyncService : Service() {
         index: Int,
         totalCount: Int,
         percent: Int,
+        viaBluetooth: Boolean = false,
         force: Boolean
     ) {
         val pct = percent.coerceIn(0, 100)
@@ -710,10 +960,15 @@ class ClipSyncService : Service() {
             pct < 100 -> "\u2007\u2007$pct%"
             else -> "\u2007100%"
         }
-        val detail = if (totalCount == 1) {
+        val baseDetail = if (totalCount == 1) {
             "$verb $fileName ($pct%)"
         } else {
             "[${index + 1}/$totalCount] $fileName · $pct%"
+        }
+        val detail = if (viaBluetooth) {
+            "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi）· $baseDetail"
+        } else {
+            baseDetail
         }
         if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force)) {
             _state.value = SyncUiState(true, "$pct%", detail)
@@ -724,7 +979,8 @@ class ClipSyncService : Service() {
         capsule: String,
         uiDetail: String,
         notifDetail: String = uiDetail,
-        force: Boolean = false
+        force: Boolean = false,
+        alert: Boolean = false
     ) {
         if (isServiceDestroyed) return
         _state.value = SyncUiState(true, capsule, uiDetail)
@@ -732,7 +988,8 @@ class ClipSyncService : Service() {
             capsuleText = capsule,
             detailText = notifDetail,
             enableFluidCloud = fluidCloudEnabled,
-            force = force
+            force = force,
+            alert = alert
         )
     }
 
@@ -741,6 +998,9 @@ class ClipSyncService : Service() {
         instance = null
         lanConnectedFlag = false
         btConnectedFlag = false
+        synchronized(btReceiveLock) {
+            cleanupBtReceiveSessionLocked(deletePending = true)
+        }
         restoreJob?.cancel()
         shizukuWatchJob?.cancel()
         loopJob?.cancel()
@@ -758,4 +1018,15 @@ class ClipSyncService : Service() {
 
     private data class FileMeta(val uri: Uri, val name: String, val size: Long)
     private data class RemoteFileOffer(val id: String, val name: String, val size: Long, val mime: String)
+    private class BtReceiveSession(
+        val transferId: String,
+        val batchId: String,
+        val batchIndex: Int,
+        val batchTotal: Int,
+        val fileName: String,
+        val fileSize: Long,
+        val targetUri: Uri,
+        val outputStream: OutputStream,
+        var receivedBytes: Long = 0L
+    )
 }

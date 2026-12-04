@@ -6,12 +6,15 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.net.Uri
 import com.clipbridge.x8.protocol.ClipFrame
 import com.clipbridge.x8.protocol.FrameType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BluetoothSppClient(
     private val context: Context,
@@ -19,6 +22,8 @@ class BluetoothSppClient(
     private val onFrameReceived: (ClipFrame) -> Unit
 ) {
     private val serviceUuid: UUID = UUID.fromString("8f3c6b20-9a14-4d2e-8b71-5c9e1a3f7d02")
+    private val isConnecting = AtomicBoolean(false)
+    private val writeLock = Any()
     private var socket: BluetoothSocket? = null
     private var outStream: OutputStream? = null
 
@@ -40,17 +45,20 @@ class BluetoothSppClient(
 
     @SuppressLint("MissingPermission")
     suspend fun connectAndListen(macAddress: String, token: String) = withContext(Dispatchers.IO) {
-        disconnect()
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val device = manager.adapter?.getRemoteDevice(macAddress) ?: return@withContext
-
+        if (!isConnecting.compareAndSet(false, true)) return@withContext
         try {
+            disconnect()
+            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+            val device = manager.adapter?.getRemoteDevice(macAddress) ?: return@withContext
+
             val s = device.createRfcommSocketToServiceRecord(serviceUuid)
             s.connect()
             socket = s
             outStream = s.outputStream
-            outStream?.write(ClipFrame.createAuth(token).serialize())
-            outStream?.flush()
+            synchronized(writeLock) {
+                outStream?.write(ClipFrame.createAuth(token).serialize())
+                outStream?.flush()
+            }
 
             isConnected = true
             onStateChanged(true)
@@ -58,25 +66,101 @@ class BluetoothSppClient(
             val input = s.inputStream
             while (isConnected) {
                 val frame = ClipFrame.readFromStream(input) ?: break
-                if (frame.type == FrameType.TEXT) {
-                    onFrameReceived(frame)
+                when (frame.type) {
+                    FrameType.TEXT,
+                    FrameType.FILE_START,
+                    FrameType.FILE_CHUNK,
+                    FrameType.FILE_END,
+                    FrameType.FILE_ABORT -> onFrameReceived(frame)
+                    else -> Unit
                 }
             }
         } catch (_: Exception) {
         } finally {
             disconnect()
+            isConnecting.set(false)
         }
     }
 
-    @Synchronized
+    fun sendFrame(frame: ClipFrame): Boolean {
+        if (!isConnected) return false
+        return synchronized(writeLock) {
+            if (!isConnected) return false
+            try {
+                val out = outStream ?: return false
+                out.write(frame.serialize())
+                out.flush()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
     fun sendText(frame: ClipFrame): Boolean {
-        if (!isConnected || frame.type != FrameType.TEXT) return false
-        return try {
-            outStream?.write(frame.serialize())
-            outStream?.flush()
-            true
-        } catch (_: Exception) {
-            false
+        if (frame.type != FrameType.TEXT) return false
+        return sendFrame(frame)
+    }
+
+    suspend fun sendFile(
+        context: Context,
+        uri: Uri,
+        transferId: String,
+        batchId: String,
+        batchIndex: Int,
+        batchTotal: Int,
+        fileName: String,
+        fileSize: Long,
+        mime: String,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isConnected) {
+            return@withContext Result.failure(IllegalStateException("蓝牙未连接"))
+        }
+
+        val metaJson = JSONObject().apply {
+            put("transferId", transferId)
+            put("batchId", batchId)
+            put("batchIndex", batchIndex)
+            put("batchTotal", batchTotal)
+            put("name", fileName)
+            put("size", fileSize)
+            put("mime", mime)
+        }.toString()
+
+        if (!sendFrame(ClipFrame.createFileStart(metaJson))) {
+            return@withContext Result.failure(IllegalStateException("蓝牙发送文件头失败"))
+        }
+
+        try {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("无法读取文件：$fileName")
+
+            input.use { stream ->
+                val buffer = ByteArray(ClipFrame.FILE_CHUNK_BYTES)
+                var sentBytes = 0L
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
+                    if (!sendFrame(ClipFrame.createFileChunk(chunk))) {
+                        throw IllegalStateException("蓝牙连接中断")
+                    }
+                    sentBytes += read
+                    onProgress(sentBytes, fileSize)
+                }
+            }
+
+            if (!sendFrame(ClipFrame.createFileEnd(transferId))) {
+                throw IllegalStateException("蓝牙发送完成标记失败")
+            }
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (isConnected) {
+                sendFrame(ClipFrame.createFileAbort(transferId))
+            }
+            Result.failure(e)
         }
     }
 

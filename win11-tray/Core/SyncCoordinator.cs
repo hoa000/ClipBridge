@@ -4,6 +4,8 @@ using ClipBridge.Win.Transport;
 
 namespace ClipBridge.Win.Core;
 
+public sealed record TransferResult(bool Success, string? ErrorReason = null, bool ViaBluetooth = false);
+
 public sealed class SyncCoordinator : IDisposable
 {
     private readonly SynchronizationContext _uiContext;
@@ -15,6 +17,7 @@ public sealed class SyncCoordinator : IDisposable
     public string Token { get; }
     public event Action<string>? StatusChanged;
     public event Action<IReadOnlyList<string>>? FilesReceived;
+    public event Action<string, string>? TransferNotice;
 
     public SyncCoordinator(AppConfig config)
     {
@@ -22,12 +25,14 @@ public sealed class SyncCoordinator : IDisposable
         _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
         _clipboard = new WinClipboardMonitor();
         _lan = new LanWebSocketServer(config.Token, () => config.SaveDirectory);
-        _bt = new BluetoothSppServer(config.Token);
+        _bt = new BluetoothSppServer(config.Token, () => config.SaveDirectory);
 
         _clipboard.LocalClipboardChanged += OnLocalClipboardChanged;
         _lan.FrameReceived += OnRemoteFrameReceived;
         _lan.FilesReceived += OnRemoteFilesReceived;
         _bt.FrameReceived += OnRemoteFrameReceived;
+        _bt.FilesReceived += OnRemoteFilesReceived;
+        _bt.TransferNotice += (title, text) => _uiContext.Post(_ => TransferNotice?.Invoke(title, text), null);
         _lan.ConnectionStateChanged += _ => NotifyStatus();
         _bt.ConnectionStateChanged += _ => NotifyStatus();
     }
@@ -73,29 +78,73 @@ public sealed class SyncCoordinator : IDisposable
     }
 
     public bool IsLanConnected => _lan.IsConnected;
+    public bool IsBluetoothConnected => _bt.IsConnected;
+    public bool IsAnyConnected => _lan.IsConnected || _bt.IsConnected;
 
-    public async Task<bool> SendFilesToPhoneAsync(IReadOnlyList<string> filePaths)
+    public async Task<TransferResult> SendFilesToPhoneAsync(IReadOnlyList<string> filePaths)
     {
-        return await _lan.OfferFilesToPhoneAsync(filePaths);
+        if (filePaths.Count == 0)
+        {
+            return new TransferResult(false, "未选择任何文件");
+        }
+
+        var validFiles = filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
+        if (validFiles.Count == 0)
+        {
+            var hasDir = filePaths.Any(Directory.Exists);
+            return new TransferResult(false, hasDir ? "暂不支持直接发送文件夹，请选择具体文件" : "文件不存在或无权读取");
+        }
+
+        if (_lan.IsConnected)
+        {
+            var ok = await _lan.OfferFilesToPhoneAsync(validFiles);
+            return ok
+                ? new TransferResult(true, ViaBluetooth: false)
+                : new TransferResult(false, "局域网连接已断开，未能通知手机端接收", ViaBluetooth: false);
+        }
+
+        if (_bt.IsConnected)
+        {
+            var ok = await _bt.SendFilesAsync(validFiles);
+            return ok
+                ? new TransferResult(true, ViaBluetooth: true)
+                : new TransferResult(false, "蓝牙连接中断或读取文件失败，传输未完成", ViaBluetooth: true);
+        }
+
+        return new TransferResult(false, "未连接到 OPPO Find X8（局域网与蓝牙均未连接）");
     }
 
-    public async Task<bool> SendTextToPhoneAsync(string text)
+    public async Task<TransferResult> SendTextToPhoneAsync(string text)
     {
-        if (string.IsNullOrEmpty(text)) return false;
+        if (string.IsNullOrEmpty(text))
+        {
+            return new TransferResult(false, "分享的文本内容为空");
+        }
+        if (!_lan.IsConnected && !_bt.IsConnected)
+        {
+            return new TransferResult(false, "未连接到 OPPO Find X8（局域网与蓝牙均未连接）");
+        }
+
         var frame = ClipFrame.CreateText(text);
-        if (_lan.IsConnected && await _lan.SendAsync(frame)) return true;
-        if (_bt.IsConnected && await _bt.SendTextAsync(frame)) return true;
-        return false;
+        if (_lan.IsConnected && await _lan.SendAsync(frame))
+        {
+            return new TransferResult(true, ViaBluetooth: false);
+        }
+        if (_bt.IsConnected && await _bt.SendTextAsync(frame))
+        {
+            return new TransferResult(true, ViaBluetooth: true);
+        }
+        return new TransferResult(false, "发送通道异常，文本未能送达手机");
     }
 
     public string CurrentStatusText
     {
         get
         {
-            if (IsPaused) return "已暂停同步";
-            if (_lan.IsConnected) return "Wi-Fi 已连接（文本 + 10MB 图片）";
-            if (_bt.IsConnected) return "蓝牙兜底已连接（纯文本）";
-            return "等待 Find X8 连接...";
+            if (IsPaused) return "已暂停";
+            if (_lan.IsConnected) return "局域网已连接";
+            if (_bt.IsConnected) return "蓝牙已连接";
+            return "待连接";
         }
     }
 

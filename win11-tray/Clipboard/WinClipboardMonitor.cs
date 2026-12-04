@@ -118,8 +118,11 @@ public sealed class WinClipboardMonitor : NativeWindow, IDisposable
 
         if (frame.Type == FrameType.Text)
         {
-            var text = System.Text.Encoding.UTF8.GetString(frame.Payload);
-            RetryClipboard(() => System.Windows.Forms.Clipboard.SetText(text));
+            var text = System.Text.Encoding.UTF8.GetString(frame.Payload).Replace("\0", string.Empty);
+            if (!string.IsNullOrEmpty(text))
+            {
+                RetryClipboard(() => System.Windows.Forms.Clipboard.SetText(text));
+            }
         }
         else if (frame.Type == FrameType.Image)
         {
@@ -129,10 +132,28 @@ public sealed class WinClipboardMonitor : NativeWindow, IDisposable
                 using var bmp = new Bitmap(ms);
                 var dataObj = new DataObject();
                 dataObj.SetData(DataFormats.Bitmap, true, new Bitmap(bmp));
-                dataObj.SetData("PNG", false, new MemoryStream(frame.Payload));
+                MemoryStream pngStream;
+                if (IsPngHeader(frame.Payload))
+                {
+                    pngStream = new MemoryStream(frame.Payload);
+                }
+                else
+                {
+                    pngStream = new MemoryStream();
+                    bmp.Save(pngStream, ImageFormat.Png);
+                    pngStream.Position = 0;
+                }
+                dataObj.SetData("PNG", false, pngStream);
                 System.Windows.Forms.Clipboard.SetDataObject(dataObj, true);
             });
         }
+    }
+
+    private static bool IsPngHeader(byte[] data)
+    {
+        return data.Length >= 8 &&
+               data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+               data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A;
     }
 
     public void ApplyReceivedFiles(IReadOnlyList<string> filePaths)

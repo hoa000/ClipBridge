@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import com.clipbridge.x8.ClipboardReadActivity
 import com.clipbridge.x8.MainActivity
+import com.clipbridge.x8.R
 import com.clipbridge.x8.clipboard.ShizukuClipboardBridge
 
 /**
@@ -27,6 +28,7 @@ class FluidCloudNotifier(private val context: Context) {
     companion object {
         private val LEGACY_CHANNEL_IDS = listOf("clipbridge_live_status", "clipbridge_live_v2", "clipbridge_live_v3")
         const val CHANNEL_ID = "clipbridge_live_v4"
+        const val ALERT_CHANNEL_ID = "clipbridge_live_alert_v1"
         const val NOTIFICATION_ID = 10086
     }
 
@@ -48,12 +50,25 @@ class FluidCloudNotifier(private val context: Context) {
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
+
+        val alertChannel = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "ClipBridge 异常与失败提醒",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "分享或传输失败时在流体云弹出展开具体原因"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(alertChannel)
     }
 
     fun buildNotification(
         capsuleText: String,
         detailText: String,
-        enableFluidCloud: Boolean
+        enableFluidCloud: Boolean,
+        alert: Boolean = false
     ): Notification {
         val openMainIntent = Intent(context, MainActivity::class.java)
         val mainPi = PendingIntent.getActivity(
@@ -91,16 +106,20 @@ class FluidCloudNotifier(private val context: Context) {
 
         val cleanTitleTag = capsuleText.trim('\u2007', ' ')
         val titleText = if (detailText.isBlank()) "ClipBridge" else "ClipBridge · $cleanTitleTag"
-        val builder = Notification.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+        val channelId = if (alert) ALERT_CHANNEL_ID else CHANNEL_ID
+        val builder = Notification.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_clip_copy)
             .setContentTitle(titleText)
             .setOngoing(true)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(!alert)
             .setContentIntent(mainPi)
             .addAction(pushAction)
 
         if (detailText.isNotBlank()) {
             builder.setContentText(detailText)
+            if (alert) {
+                builder.setStyle(Notification.BigTextStyle().bigText(detailText))
+            }
         }
 
         // Android 16+ / ColorOS 17 原生 Live Updates 实况流体云胶囊
@@ -124,14 +143,15 @@ class FluidCloudNotifier(private val context: Context) {
         capsuleText: String,
         detailText: String,
         enableFluidCloud: Boolean,
-        force: Boolean = false
+        force: Boolean = false,
+        alert: Boolean = false
     ) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastUpdateTs < 5000L) return
+        if (!force && !alert && now - lastUpdateTs < 5000L) return
         lastUpdateTs = now
         nm.notify(
             NOTIFICATION_ID,
-            buildNotification(capsuleText, detailText, enableFluidCloud)
+            buildNotification(capsuleText, detailText, enableFluidCloud, alert = alert)
         )
     }
 

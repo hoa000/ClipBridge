@@ -8,6 +8,7 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.clipbridge.x8.protocol.ClipFrame
 import com.clipbridge.x8.protocol.FrameType
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 sealed class ClipReadResult {
@@ -24,6 +25,7 @@ class AndroidClipboardManager(
     private val onSensitiveSkipped: () -> Unit = {}
 ) {
     private val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    private val lock = Any()
     private var lastRemoteHash: String? = null
     private var lastRemoteTs: Long = 0L
     private var lastLocalHash: String? = null
@@ -48,7 +50,9 @@ class AndroidClipboardManager(
      * 服务启动时静默记录当前剪切板哈希作为基线，避免把开开关前已有的旧内容误推给电脑。
      */
     fun seedBaselineIfEmpty() {
-        if (lastLocalHash != null) return
+        synchronized(lock) {
+            if (lastLocalHash != null) return
+        }
         val clip = ShizukuClipboardBridge.readPrimaryClip() ?: try {
             cm.primaryClip
         } catch (_: Exception) {
@@ -57,7 +61,9 @@ class AndroidClipboardManager(
 
         when (val result = parseClipData(clip, allowDuplicate = false)) {
             is ClipReadResult.FrameReady -> {
-                lastLocalHash = result.frame.hashHex
+                synchronized(lock) {
+                    lastLocalHash = result.frame.hashHex
+                }
             }
             else -> Unit
         }
@@ -91,36 +97,38 @@ class AndroidClipboardManager(
         ) == true
         if (isSensitive) return ClipReadResult.SensitiveSkipped
 
-        val item = clip.getItemAt(0)
-        val frame: ClipFrame = when {
-            item.uri != null && isImageClip(clip.description, item.uri) -> {
-                val bytes = readImageBytes(item.uri) ?: return ClipReadResult.ImageTooLarge
-                ClipFrame.createImage(bytes)
-            }
-            !item.text.isNullOrEmpty() -> {
-                ClipFrame.createText(item.text.toString())
-            }
-            else -> return ClipReadResult.Empty
+        val item0 = clip.getItemAt(0)
+        val frame: ClipFrame = if (item0.uri != null && isImageClip(clip.description, item0.uri)) {
+            val bytes = readImageBytes(item0.uri) ?: return ClipReadResult.ImageTooLarge
+            ClipFrame.createImage(bytes)
+        } else {
+            val fullText = extractFullText(clip)
+            if (fullText.isEmpty()) return ClipReadResult.Empty
+            ClipFrame.createText(fullText)
         }
 
         val now = System.currentTimeMillis()
-        if (!allowDuplicate) {
-            if (frame.hashHex == lastRemoteHash && now - lastRemoteTs < 5000L) {
-                return ClipReadResult.UnchangedOrEcho
+        synchronized(lock) {
+            if (!allowDuplicate) {
+                if (frame.hashHex == lastRemoteHash && now - lastRemoteTs < 5000L) {
+                    return ClipReadResult.UnchangedOrEcho
+                }
+                if (frame.hashHex == lastLocalHash) {
+                    return ClipReadResult.UnchangedOrEcho
+                }
             }
-            if (frame.hashHex == lastLocalHash) {
-                return ClipReadResult.UnchangedOrEcho
-            }
-        }
 
-        lastLocalHash = frame.hashHex
+            lastLocalHash = frame.hashHex
+        }
         return ClipReadResult.FrameReady(frame)
     }
 
     fun applyRemoteFrame(frame: ClipFrame) {
-        lastRemoteHash = frame.hashHex
-        lastRemoteTs = System.currentTimeMillis()
-        lastLocalHash = frame.hashHex
+        synchronized(lock) {
+            lastRemoteHash = frame.hashHex
+            lastRemoteTs = System.currentTimeMillis()
+            lastLocalHash = frame.hashHex
+        }
 
         when (frame.type) {
             FrameType.TEXT -> {
@@ -143,6 +151,22 @@ class AndroidClipboardManager(
         }
     }
 
+    private fun extractFullText(clip: ClipData): String {
+        val sb = StringBuilder()
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i) ?: continue
+            val part = try {
+                item.coerceToText(context)
+            } catch (_: Exception) {
+                item.text
+            }
+            if (!part.isNullOrEmpty()) {
+                sb.append(part)
+            }
+        }
+        return sb.toString()
+    }
+
     private fun isImageClip(desc: ClipDescription, uri: Uri): Boolean {
         if (desc.hasMimeType("image/*")) return true
         val mime = context.contentResolver.getType(uri)
@@ -152,8 +176,17 @@ class AndroidClipboardManager(
     private fun readImageBytes(uri: Uri): ByteArray? {
         return try {
             context.contentResolver.openInputStream(uri)?.use { input ->
-                val bytes = input.readBytes()
-                if (bytes.size in 1..ClipFrame.MAX_PAYLOAD_BYTES) bytes else null
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > ClipFrame.MAX_PAYLOAD_BYTES) return null
+                    out.write(buffer, 0, read)
+                }
+                if (total > 0) out.toByteArray() else null
             }
         } catch (_: Exception) {
             null

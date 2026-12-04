@@ -1,8 +1,11 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Security;
 using ClipBridge.Win.Core;
 using ClipBridge.Win.Transport;
 using Microsoft.Win32;
+using Windows.Data.Xml.Dom;
+using Windows.UI.Notifications;
 
 namespace ClipBridge.Win;
 
@@ -11,6 +14,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppRegName = "ClipBridgeWin";
     private const string ContextMenuKeyPath = @"Software\Classes\*\shell\ClipBridgeSendToPhone";
+    private const string ToastAppId = "ClipBridge.Win";
 
     private readonly AppConfig _config;
     private readonly NotifyIcon _trayIcon;
@@ -26,17 +30,17 @@ public sealed class TrayApplicationContext : ApplicationContext
         _coordinator = new SyncCoordinator(_config);
         _ipcServer = new LocalIpcServer();
 
-        _statusItem = new ToolStripMenuItem("状态：初始化中...") { Enabled = false };
+        _statusItem = new ToolStripMenuItem("状态：待连接") { Enabled = false };
         var ips = string.Join(", ", LanWebSocketServer.GetLocalIPv4Addresses());
-        var infoItem = new ToolStripMenuItem($"配对码：{_config.Token}（点击复制）", null, (_, _) =>
+        var infoItem = new ToolStripMenuItem($"配对码：{_config.Token}", null, (_, _) =>
         {
             System.Windows.Forms.Clipboard.SetText(_config.Token);
             ShowBalloon("配对码已复制", $"本机 IP：{ips}\n端口：{LanWebSocketServer.WsPort}");
         });
 
-        var sendFilesItem = new ToolStripMenuItem("发送文件到 OPPO Find X8...", null, ChooseAndSendFiles);
-        var openFolderItem = new ToolStripMenuItem("打开文件保存目录", null, OpenSaveDirectory);
-        var setFolderItem = new ToolStripMenuItem("设置文件保存目录...", null, ChooseSaveDirectory);
+        var sendFilesItem = new ToolStripMenuItem("发送文件...", null, ChooseAndSendFiles);
+        var openFolderItem = new ToolStripMenuItem("打开保存目录", null, OpenSaveDirectory);
+        var setFolderItem = new ToolStripMenuItem("更改保存目录...", null, ChooseSaveDirectory);
 
         _pauseItem = new ToolStripMenuItem("暂停同步", null, TogglePause);
         _autoStartItem = new ToolStripMenuItem("开机自启", null, ToggleAutoStart)
@@ -81,13 +85,16 @@ public sealed class TrayApplicationContext : ApplicationContext
             ShowBalloon("文件接收完成", tip);
         };
 
+        _coordinator.TransferNotice += (title, text) => ShowBalloon(title, text);
+
         _ipcServer.FilesRequested += files => _ = HandleOutgoingFilesAsync(files);
         _ipcServer.TextRequested += text => _ = HandleOutgoingTextAsync(text);
 
         EnsureExplorerContextMenu();
+        EnsureToastAumidRegistration();
         _coordinator.Start();
         _ipcServer.Start();
-        ShowBalloon("ClipBridge 已启动", $"配对码：{_config.Token}\n局域网 IP：{ips}");
+        ShowBalloon("ClipBridge 已启动", "右键托盘图标查看状态与设置");
     }
 
     private void ChooseAndSendFiles(object? sender, EventArgs e)
@@ -108,30 +115,46 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         if (files.Count == 0) return;
 
-        if (!_coordinator.IsLanConnected)
+        if (!_coordinator.IsAnyConnected)
         {
-            ShowBalloon("发送失败", "文件传输需与 OPPO Find X8 连接同一 Wi-Fi");
+            ShowBalloon("分享失败", "未连接到 OPPO Find X8（局域网与蓝牙均未连接）", ToolTipIcon.Warning);
             return;
         }
 
-        var ok = await _coordinator.SendFilesToPhoneAsync(files);
-        if (ok)
+        var viaBluetooth = !_coordinator.IsLanConnected && _coordinator.IsBluetoothConnected;
+        if (viaBluetooth)
         {
-            var tip = files.Count == 1
-                ? $"正在发送「{Path.GetFileName(files[0])}」到 OPPO Find X8"
-                : $"正在发送 {files.Count} 个文件到 OPPO Find X8";
-            ShowBalloon("已发起文件传输", tip);
+            ShowBalloon("蓝牙发送文件", "正在通过蓝牙传输文件（速度较慢，大文件建议连同一 Wi-Fi）");
+        }
+
+        var result = await _coordinator.SendFilesToPhoneAsync(files);
+        if (result.Success)
+        {
+            if (result.ViaBluetooth)
+            {
+                var tip = files.Count == 1
+                    ? $"已通过蓝牙发送「{Path.GetFileName(files[0])}」到 OPPO Find X8"
+                    : $"已通过蓝牙发送 {files.Count} 个文件到 OPPO Find X8";
+                ShowBalloon("蓝牙发送完成", tip);
+            }
+            else
+            {
+                var tip = files.Count == 1
+                    ? $"正在发送「{Path.GetFileName(files[0])}」到 OPPO Find X8"
+                    : $"正在发送 {files.Count} 个文件到 OPPO Find X8";
+                ShowBalloon("已发起文件传输", tip);
+            }
         }
         else
         {
-            ShowBalloon("发送失败", "未能通知手机端，请确认局域网连接正常");
+            ShowBalloon("分享失败", result.ErrorReason ?? "文件发送失败，请检查连接状态", ToolTipIcon.Warning);
         }
     }
 
     private async Task HandleOutgoingTextAsync(string text)
     {
-        var ok = await _coordinator.SendTextToPhoneAsync(text);
-        if (ok)
+        var result = await _coordinator.SendTextToPhoneAsync(text);
+        if (result.Success)
         {
             var preview = text.Replace("\r", "").Replace("\n", " ");
             if (preview.Length > 30) preview = preview[..30] + "...";
@@ -139,7 +162,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
         else
         {
-            ShowBalloon("发送失败", "未连接到 OPPO Find X8");
+            ShowBalloon("分享失败", result.ErrorReason ?? "文本发送失败，请检查连接状态", ToolTipIcon.Warning);
         }
     }
 
@@ -238,11 +261,54 @@ public sealed class TrayApplicationContext : ApplicationContext
         return key?.GetValue(AppRegName) != null;
     }
 
-    private void ShowBalloon(string title, string text)
+    private void ShowBalloon(string title, string text, ToolTipIcon icon = ToolTipIcon.None)
     {
+        var displayTitle = icon is ToolTipIcon.Warning or ToolTipIcon.Error ? $"⚠ {title}" : title;
+        if (TryShowNativeToast(displayTitle, text))
+        {
+            return;
+        }
+
         _trayIcon.BalloonTipTitle = title;
         _trayIcon.BalloonTipText = text;
-        _trayIcon.ShowBalloonTip(3000);
+        _trayIcon.BalloonTipIcon = icon;
+        _trayIcon.ShowBalloonTip(icon == ToolTipIcon.None ? 3000 : 5000);
+    }
+
+    private static void EnsureToastAumidRegistration()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey($@"Software\Classes\AppUserModelId\{ToastAppId}");
+            key?.SetValue("DisplayName", "ClipBridge");
+            key?.SetValue("ShowInSettings", 1, RegistryValueKind.DWord);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.EnsureToastAumidRegistration", ex);
+        }
+    }
+
+    private static bool TryShowNativeToast(string title, string text)
+    {
+        try
+        {
+            var safeTitle = SecurityElement.Escape(title) ?? string.Empty;
+            var safeText = SecurityElement.Escape(text) ?? string.Empty;
+            var xml = new XmlDocument();
+            xml.LoadXml(
+                $"<toast><visual><binding template=\"ToastGeneric\"><text>{safeTitle}</text><text>{safeText}</text></binding></visual></toast>");
+            var toast = new ToastNotification(xml)
+            {
+                SuppressPopup = false
+            };
+            ToastNotificationManager.CreateToastNotifier(ToastAppId).Show(toast);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static Icon LoadTrayIcon()

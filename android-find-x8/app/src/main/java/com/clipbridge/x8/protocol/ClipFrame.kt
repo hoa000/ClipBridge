@@ -10,7 +10,11 @@ enum class FrameType(val code: Byte) {
     IMAGE(0x02),
     HEARTBEAT(0x03),
     AUTH(0x04),
-    FILE_OFFER(0x05);
+    FILE_OFFER(0x05),
+    FILE_START(0x06),
+    FILE_CHUNK(0x07),
+    FILE_END(0x08),
+    FILE_ABORT(0x09);
 
     companion object {
         fun fromCode(code: Byte): FrameType? = entries.firstOrNull { it.code == code }
@@ -36,6 +40,7 @@ class ClipFrame(
     companion object {
         const val HEADER_SIZE = 37 // 1 + 32 + 4
         const val MAX_PAYLOAD_BYTES = 10 * 1024 * 1024 // 10 MB
+        const val FILE_CHUNK_BYTES = 32 * 1024 // 32 KB
 
         private fun sha256(bytes: ByteArray): ByteArray =
             MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -53,6 +58,25 @@ class ClipFrame(
         fun createAuth(token: String): ClipFrame {
             val bytes = token.toByteArray(Charsets.UTF_8)
             return ClipFrame(FrameType.AUTH, sha256(bytes), bytes)
+        }
+
+        fun createFileStart(metaJson: String): ClipFrame {
+            val bytes = metaJson.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.FILE_START, sha256(bytes), bytes)
+        }
+
+        fun createFileChunk(chunk: ByteArray): ClipFrame {
+            return ClipFrame(FrameType.FILE_CHUNK, ByteArray(32), chunk)
+        }
+
+        fun createFileEnd(transferId: String = ""): ClipFrame {
+            val bytes = transferId.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.FILE_END, ByteArray(32), bytes)
+        }
+
+        fun createFileAbort(transferId: String = ""): ClipFrame {
+            val bytes = transferId.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.FILE_ABORT, ByteArray(32), bytes)
         }
 
         fun deserialize(bytes: ByteArray): ClipFrame? {

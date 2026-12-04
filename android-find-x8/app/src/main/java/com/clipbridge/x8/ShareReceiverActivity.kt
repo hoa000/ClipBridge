@@ -20,9 +20,17 @@ class ShareReceiverActivity : Activity() {
 
         val uris = extractSharedUris(intent)
         if (uris.isNotEmpty()) {
-            if (!ClipSyncService.isLanConnected()) {
-                ClipSyncService.notifyShareFailed("文件传输需连接同一 Wi-Fi")
-                Toast.makeText(this, "文件传输需连接同一 Wi-Fi", Toast.LENGTH_SHORT).show()
+            if (!ClipSyncService.isRunning()) {
+                val reason = "同步服务未启动，请先打开 ClipBridge 同步开关"
+                ClipSyncService.notifyShareFailed(reason)
+                Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+                finish()
+                return
+            }
+            if (!ClipSyncService.isAnyConnected()) {
+                val reason = "未连接到 Win11 电脑（局域网与蓝牙均未连接）"
+                ClipSyncService.notifyShareFailed(reason)
+                Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
                 finish()
                 return
             }
@@ -44,9 +52,17 @@ class ShareReceiverActivity : Activity() {
 
         val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
         if (sharedText != null) {
+            if (!ClipSyncService.isRunning()) {
+                val reason = "同步服务未启动，请先打开 ClipBridge 同步开关"
+                ClipSyncService.notifyShareFailed(reason)
+                Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+                finish()
+                return
+            }
             if (!ClipSyncService.isAnyConnected()) {
-                ClipSyncService.notifyShareFailed("未连接电脑，无法分享文字")
-                Toast.makeText(this, "请先启动同步并连接 Win11 电脑", Toast.LENGTH_SHORT).show()
+                val reason = "未连接到 Win11 电脑（局域网与蓝牙均未连接）"
+                ClipSyncService.notifyShareFailed(reason)
+                Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
                 finish()
                 return
             }

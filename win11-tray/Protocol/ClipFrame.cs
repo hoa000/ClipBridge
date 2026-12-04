@@ -10,13 +10,18 @@ public enum FrameType : byte
     Image = 0x02,
     Heartbeat = 0x03,
     Auth = 0x04,
-    FileOffer = 0x05
+    FileOffer = 0x05,
+    FileStart = 0x06,
+    FileChunk = 0x07,
+    FileEnd = 0x08,
+    FileAbort = 0x09
 }
 
 public sealed record ClipFrame(FrameType Type, byte[] Sha256, byte[] Payload)
 {
     public const int HeaderSize = 1 + 32 + 4; // 37 bytes
     public const int MaxPayloadBytes = 10 * 1024 * 1024; // 10 MB
+    public const int FileChunkBytes = 32 * 1024; // 32 KB
 
     public string HashHex => Convert.ToHexString(Sha256);
 
@@ -48,6 +53,29 @@ public sealed record ClipFrame(FrameType Type, byte[] Sha256, byte[] Payload)
     {
         var bytes = Encoding.UTF8.GetBytes(offerJson);
         return new ClipFrame(FrameType.FileOffer, SHA256.HashData(bytes), bytes);
+    }
+
+    public static ClipFrame CreateFileStart(string metaJson)
+    {
+        var bytes = Encoding.UTF8.GetBytes(metaJson);
+        return new ClipFrame(FrameType.FileStart, SHA256.HashData(bytes), bytes);
+    }
+
+    public static ClipFrame CreateFileChunk(byte[] chunk)
+    {
+        return new ClipFrame(FrameType.FileChunk, new byte[32], chunk);
+    }
+
+    public static ClipFrame CreateFileEnd(string transferId = "")
+    {
+        var bytes = string.IsNullOrEmpty(transferId) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(transferId);
+        return new ClipFrame(FrameType.FileEnd, new byte[32], bytes);
+    }
+
+    public static ClipFrame CreateFileAbort(string transferId = "")
+    {
+        var bytes = string.IsNullOrEmpty(transferId) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(transferId);
+        return new ClipFrame(FrameType.FileAbort, new byte[32], bytes);
     }
 
     public byte[] Serialize()

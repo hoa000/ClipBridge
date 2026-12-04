@@ -3,11 +3,13 @@ package com.clipbridge.x8
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
+import android.app.DownloadManager
 import android.bluetooth.BluetoothDevice
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -16,17 +18,35 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -67,10 +87,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class HeroVisualState {
+    WIFI,
+    BLUETOOTH,
+    IDLE
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ClipBridgeScreen() {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val isDark = isSystemInDarkTheme()
     val prefs = remember { context.getSharedPreferences("clipbridge", Context.MODE_PRIVATE) }
     val syncState by ClipSyncService.state.collectAsState()
 
@@ -79,8 +107,16 @@ private fun ClipBridgeScreen() {
     var btMac by remember { mutableStateOf(prefs.getString("bt_mac", "") ?: "") }
     var fluidCloud by remember { mutableStateOf(prefs.getBoolean("fluid_cloud", true)) }
     var hideRecents by remember { mutableStateOf(prefs.getBoolean("hide_recents", false)) }
+
+    var showPairingSheet by remember { mutableStateOf(false) }
+    var showChannelSheet by remember { mutableStateOf(false) }
     var showBtDialog by remember { mutableStateOf(false) }
     var bondedDevices by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var accessibilityEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
+    var shizukuAlive by remember { mutableStateOf(ShizukuClipboardBridge.isBinderAlive()) }
+    var shizukuAuthorized by remember { mutableStateOf(ShizukuClipboardBridge.isAuthorized()) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -96,9 +132,161 @@ private fun ClipBridgeScreen() {
         )
     }
 
+    DisposableEffect(lifecycleOwner) {
+        fun refreshShizuku() {
+            shizukuAlive = ShizukuClipboardBridge.isBinderAlive()
+            shizukuAuthorized = ShizukuClipboardBridge.isAuthorized()
+        }
+
+        val permListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+            refreshShizuku()
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                ClipSyncService.notifyShizukuStateChanged()
+                Toast.makeText(context, "Shizuku 零闪烁后台通道已启用", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val binderReceived = Shizuku.OnBinderReceivedListener {
+            refreshShizuku()
+            ClipSyncService.notifyShizukuStateChanged()
+        }
+        val binderDead = Shizuku.OnBinderDeadListener {
+            refreshShizuku()
+            ClipSyncService.notifyShizukuStateChanged()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                accessibilityEnabled = isAccessibilityServiceEnabled(context)
+                refreshShizuku()
+            }
+        }
+
+        val prefListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+            if (key == "manual_ip") {
+                manualIp = sp.getString("manual_ip", "") ?: ""
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+
+        Shizuku.addRequestPermissionResultListener(permListener)
+        Shizuku.addBinderReceivedListenerSticky(binderReceived)
+        Shizuku.addBinderDeadListener(binderDead)
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+            Shizuku.removeRequestPermissionResultListener(permListener)
+            Shizuku.removeBinderReceivedListener(binderReceived)
+            Shizuku.removeBinderDeadListener(binderDead)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    fun persistAndSyncService(
+        newToken: String = token,
+        newIp: String = manualIp,
+        newBtMac: String = btMac,
+        newFluidCloud: Boolean = fluidCloud,
+        forceStart: Boolean = false
+    ) {
+        val cleanToken = newToken.trim()
+        val cleanIp = newIp.trim()
+        val cleanBt = newBtMac.trim()
+        prefs.edit()
+            .putString("token", cleanToken)
+            .putString("manual_ip", cleanIp)
+            .putString("bt_mac", cleanBt)
+            .putBoolean("fluid_cloud", newFluidCloud)
+            .apply()
+
+        if (forceStart || syncState.running) {
+            val intent = Intent(context, ClipSyncService::class.java).apply {
+                putExtra(ClipSyncService.EXTRA_TOKEN, cleanToken)
+                putExtra(ClipSyncService.EXTRA_MANUAL_IP, cleanIp)
+                putExtra(ClipSyncService.EXTRA_BT_MAC, cleanBt)
+                putExtra(ClipSyncService.EXTRA_FLUID_CLOUD, newFluidCloud)
+            }
+            context.startForegroundService(intent)
+        }
+    }
+
+    val heroState = when {
+        !syncState.running -> HeroVisualState.IDLE
+        syncState.modeLabel == "Wi-Fi" || ClipSyncService.isLanConnected() -> HeroVisualState.WIFI
+        syncState.modeLabel == "蓝牙" || ClipSyncService.isAnyConnected() -> HeroVisualState.BLUETOOTH
+        else -> HeroVisualState.IDLE
+    }
+
+    val heroTitle = when {
+        !syncState.running -> "未启动"
+        heroState == HeroVisualState.WIFI -> "局域网连接"
+        heroState == HeroVisualState.BLUETOOTH -> "蓝牙兜底"
+        else -> "待连接"
+    }
+
+    val targetCardColor = when (heroState) {
+        HeroVisualState.WIFI -> if (isDark) Color(0xFF102038) else Color(0xFFEAF2FF)
+        HeroVisualState.BLUETOOTH -> if (isDark) Color(0xFF102528) else Color(0xFFEAF5F5)
+        HeroVisualState.IDLE -> MaterialTheme.colorScheme.surface
+    }
+    val targetDotColor = when (heroState) {
+        HeroVisualState.WIFI -> if (isDark) Color(0xFF4D8DFF) else Color(0xFF0A59F7)
+        HeroVisualState.BLUETOOTH -> if (isDark) Color(0xFF26C6DA) else Color(0xFF0097A7)
+        HeroVisualState.IDLE -> if (isDark) Color(0xFF6B7280) else Color(0xFFA1A6B3)
+    }
+
+    val animatedCardColor by animateColorAsState(
+        targetValue = targetCardColor,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "heroCardColor"
+    )
+    val animatedDotColor by animateColorAsState(
+        targetValue = targetDotColor,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "heroDotColor"
+    )
+
+    val pairingSummary = when {
+        token.isBlank() -> "未配置"
+        manualIp.isNotBlank() -> manualIp
+        else -> "已配置 · 自动发现"
+    }
+
+    val (channelBadgeText, channelBadgeBg, channelBadgeFg) = when {
+        shizukuAuthorized -> Triple(
+            "Shizuku 已生效",
+            if (isDark) Color(0xFF112A1E) else Color(0xFFE7F7EE),
+            if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
+        )
+        accessibilityEnabled -> Triple(
+            "无障碍兜底",
+            if (isDark) Color(0xFF132542) else Color(0xFFEAF2FF),
+            if (isDark) Color(0xFF60A5FA) else Color(0xFF0A59F7)
+        )
+        else -> Triple(
+            "待配置",
+            if (isDark) Color(0xFF23252B) else Color(0xFFF1F3F6),
+            MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
-            TopAppBar(title = { Text("ClipBridge · Find X8") })
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "ClipBridge",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.3).sp
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Transparent,
+                    scrolledContainerColor = Color.Transparent,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground
+                )
+            )
         }
     ) { innerPadding ->
         Column(
@@ -109,250 +297,460 @@ private fun ClipBridgeScreen() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 状态卡片（ColorOS 圆角卡片风格）
+            Spacer(Modifier.height(2.dp))
+
+            // 1. 核心状态主卡片（Hero Card）
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = animatedCardColor),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
             ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 20.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(syncState.modeLabel, style = MaterialTheme.typography.headlineSmall)
-                            Text(syncState.detail, style = MaterialTheme.typography.bodyMedium)
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(animatedDotColor)
+                            )
+                            Text(
+                                text = heroTitle,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Switch(
                             checked = syncState.running,
                             onCheckedChange = { turnOn ->
-                                prefs.edit()
-                                    .putString("token", token.trim())
-                                    .putString("manual_ip", manualIp.trim())
-                                    .putString("bt_mac", btMac.trim())
-                                    .putBoolean("fluid_cloud", fluidCloud)
-                                    .apply()
-                                val intent = Intent(context, ClipSyncService::class.java).apply {
-                                    putExtra(ClipSyncService.EXTRA_TOKEN, token.trim())
-                                    putExtra(ClipSyncService.EXTRA_MANUAL_IP, manualIp.trim())
-                                    putExtra(ClipSyncService.EXTRA_BT_MAC, btMac.trim())
-                                    putExtra(ClipSyncService.EXTRA_FLUID_CLOUD, fluidCloud)
-                                }
-                                if (turnOn) context.startForegroundService(intent)
-                                else context.stopService(intent)
-                            }
-                        )
-                    }
-                }
-            }
-
-            // 连接参数卡片
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Win11 配对设置", style = MaterialTheme.typography.titleMedium)
-                    OutlinedTextField(
-                        value = token,
-                        onValueChange = { token = it },
-                        label = { Text("6 位配对码（右键 Win11 托盘查看）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = manualIp,
-                        onValueChange = { manualIp = it },
-                        label = { Text("电脑局域网 IP（留空则自动发现）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = btMac,
-                        onValueChange = { btMac = it },
-                        label = { Text("电脑蓝牙 MAC（可选，Wi-Fi 断开自动兜底）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    FilledTonalButton(
-                        onClick = {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.BLUETOOTH_CONNECT
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (!granted) {
-                                permLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.BLUETOOTH_CONNECT,
-                                        Manifest.permission.BLUETOOTH_SCAN
-                                    )
-                                )
-                                Toast.makeText(context, "请先授予蓝牙连接权限后再试", Toast.LENGTH_SHORT).show()
-                                return@FilledTonalButton
-                            }
-                            bondedDevices = BluetoothSppClient.getBondedDevices(context)
-                            showBtDialog = true
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("从已配对设备选择")
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("联动 ColorOS 17 流体云胶囊")
-                        Switch(checked = fluidCloud, onCheckedChange = { fluidCloud = it })
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("隐藏最近任务后台卡片")
-                        Switch(
-                            checked = hideRecents,
-                            onCheckedChange = { enabled ->
-                                hideRecents = enabled
-                                prefs.edit().putBoolean("hide_recents", enabled).apply()
-                                applyExcludeFromRecents(context, enabled)
-                            }
-                        )
-                    }
-                }
-            }
-
-            // Shizuku 零闪烁后台通道 + 无障碍兜底状态
-            val lifecycleOwner = LocalLifecycleOwner.current
-            var accessibilityEnabled by remember { mutableStateOf(isAccessibilityServiceEnabled(context)) }
-            var shizukuAlive by remember { mutableStateOf(ShizukuClipboardBridge.isBinderAlive()) }
-            var shizukuAuthorized by remember { mutableStateOf(ShizukuClipboardBridge.isAuthorized()) }
-
-            DisposableEffect(lifecycleOwner) {
-                fun refreshShizuku() {
-                    shizukuAlive = ShizukuClipboardBridge.isBinderAlive()
-                    shizukuAuthorized = ShizukuClipboardBridge.isAuthorized()
-                }
-
-                val permListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-                    refreshShizuku()
-                    if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                        ClipSyncService.notifyShizukuStateChanged()
-                        Toast.makeText(context, "Shizuku 零闪烁后台通道已启用", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                val binderReceived = Shizuku.OnBinderReceivedListener {
-                    refreshShizuku()
-                    ClipSyncService.notifyShizukuStateChanged()
-                }
-                val binderDead = Shizuku.OnBinderDeadListener {
-                    refreshShizuku()
-                    ClipSyncService.notifyShizukuStateChanged()
-                }
-                val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) {
-                        accessibilityEnabled = isAccessibilityServiceEnabled(context)
-                        refreshShizuku()
-                    }
-                }
-
-                Shizuku.addRequestPermissionResultListener(permListener)
-                Shizuku.addBinderReceivedListenerSticky(binderReceived)
-                Shizuku.addBinderDeadListener(binderDead)
-                lifecycleOwner.lifecycle.addObserver(observer)
-                onDispose {
-                    Shizuku.removeRequestPermissionResultListener(permListener)
-                    Shizuku.removeBinderReceivedListener(binderReceived)
-                    Shizuku.removeBinderDeadListener(binderDead)
-                    lifecycleOwner.lifecycle.removeObserver(observer)
-                }
-            }
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val shizukuTitle = when {
-                        shizukuAuthorized -> "Shizuku 零闪烁通道（已生效）"
-                        shizukuAlive -> "Shizuku 零闪烁通道（待授权）"
-                        else -> "Shizuku 零闪烁通道（未启动）"
-                    }
-                    Text(shizukuTitle, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "优先通过 Shizuku 在后台直读剪切板，全应用自动同步且完全无闪烁；若 Shizuku 未启动则自动回退到无障碍与流体云按钮。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    if (!shizukuAuthorized) {
-                        FilledTonalButton(
-                            onClick = {
-                                if (ShizukuClipboardBridge.isBinderAlive()) {
-                                    try {
-                                        Shizuku.requestPermission(1001)
-                                    } catch (_: Throwable) {
-                                        Toast.makeText(context, "请求 Shizuku 授权失败，请检查 Shizuku 状态", Toast.LENGTH_SHORT).show()
-                                    }
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (turnOn) {
+                                    persistAndSyncService(forceStart = true)
                                 } else {
-                                    val launchIntent = context.packageManager
-                                        .getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                                    if (launchIntent != null) {
-                                        context.startActivity(launchIntent)
-                                    } else {
-                                        Toast.makeText(context, "未检测到 Shizuku 应用", Toast.LENGTH_SHORT).show()
-                                    }
+                                    context.stopService(Intent(context, ClipSyncService::class.java))
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(if (shizukuAlive) "授权 Shizuku 零闪烁后台同步" else "打开 Shizuku 激活服务")
+                            }
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    Text(
+                        text = syncState.detail,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    AnimatedVisibility(
+                        visible = syncState.running,
+                        enter = fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) +
+                            expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+                        exit = fadeOut(spring(stiffness = Spring.StiffnessMediumLow)) +
+                            shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow))
+                    ) {
+                        Column {
+                            Spacer(Modifier.height(16.dp))
+                            FilledTonalButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    ClipSyncService.triggerClipboardPush(isManual = true)
+                                },
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "立即推送当前剪切板",
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }
             }
 
+            // 2. 单张分组设置卡片（ColorOS 设置页风格）
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
             ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = if (accessibilityEnabled) "无障碍兜底同步（已开启）" else "无障碍兜底同步（未开启）",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        "当 Shizuku 未启动时自动启用兜底：监听复制动作并支持在流体云点击「推送剪切板」一键补发。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    FilledTonalButton(
-                        onClick = {
-                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // 行 1：电脑配对
+                    SettingsRow(
+                        title = "电脑配对",
+                        onClick = { showPairingSheet = true }
                     ) {
-                        Text(if (accessibilityEnabled) "查看无障碍设置" else "前往开启无障碍兜底")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = pairingSummary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            ChevronText()
+                        }
                     }
-                    OutlinedButton(
-                        onClick = {
-                            if (!ClipSyncService.isRunning()) {
-                                Toast.makeText(context, "请先打开顶部同步开关", Toast.LENGTH_SHORT).show()
-                            } else {
-                                ClipSyncService.triggerClipboardPush(isManual = true)
+
+                    SettingsDivider()
+
+                    // 行 2：后台同步通道
+                    SettingsRow(
+                        title = "后台同步通道",
+                        onClick = { showChannelSheet = true }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = channelBadgeBg
+                            ) {
+                                Text(
+                                    text = channelBadgeText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = channelBadgeFg,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
                             }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("立即推送当前剪切板")
+                            ChevronText()
+                        }
                     }
+
+                    SettingsDivider()
+
+                    // 行 3：文件保存位置
+                    SettingsRow(
+                        title = "文件保存位置",
+                        onClick = { openSaveDirectory(context) }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Download/ClipBridge",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            ChevronText()
+                        }
+                    }
+
+                    SettingsDivider()
+
+                    // 行 4：流体云胶囊
+                    SettingsSwitchRow(
+                        title = "流体云胶囊",
+                        checked = fluidCloud,
+                        onCheckedChange = { enabled ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            fluidCloud = enabled
+                            persistAndSyncService(newFluidCloud = enabled)
+                        }
+                    )
+
+                    SettingsDivider()
+
+                    // 行 4：隐藏最近任务卡片
+                    SettingsSwitchRow(
+                        title = "隐藏最近任务卡片",
+                        checked = hideRecents,
+                        onCheckedChange = { enabled ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            hideRecents = enabled
+                            prefs.edit().putBoolean("hide_recents", enabled).apply()
+                            applyExcludeFromRecents(context, enabled)
+                        }
+                    )
                 }
             }
 
             Spacer(Modifier.height(16.dp))
+        }
+    }
+
+    // 底部弹窗 1：电脑配对设置
+    if (showPairingSheet) {
+        var draftToken by remember(token) { mutableStateOf(token) }
+        var draftIp by remember(manualIp) { mutableStateOf(manualIp) }
+        var draftBtMac by remember(btMac) { mutableStateOf(btMac) }
+
+        fun saveAndClosePairing() {
+            val changed = draftToken.trim() != token.trim() ||
+                draftIp.trim() != manualIp.trim() ||
+                draftBtMac.trim() != btMac.trim()
+            token = draftToken.trim()
+            manualIp = draftIp.trim()
+            btMac = draftBtMac.trim()
+            if (changed) {
+                persistAndSyncService(newToken = token, newIp = manualIp, newBtMac = btMac)
+            } else {
+                prefs.edit()
+                    .putString("token", token)
+                    .putString("manual_ip", manualIp)
+                    .putString("bt_mac", btMac)
+                    .apply()
+            }
+            showPairingSheet = false
+        }
+
+        val pairingSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { saveAndClosePairing() },
+            sheetState = pairingSheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "电脑配对",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                OutlinedTextField(
+                    value = draftToken,
+                    onValueChange = { draftToken = it },
+                    label = { Text("6 位配对码") },
+                    placeholder = { Text("右键 Win11 托盘图标查看") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = draftIp,
+                    onValueChange = { draftIp = it },
+                    label = { Text("局域网 IP（可选）") },
+                    placeholder = { Text("留空则自动发现") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = draftBtMac,
+                    onValueChange = { draftBtMac = it },
+                    label = { Text("电脑蓝牙 MAC（可选）") },
+                    placeholder = { Text("Wi-Fi 断开时自动蓝牙兜底") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                FilledTonalButton(
+                    onClick = {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.BLUETOOTH_CONNECT
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            permLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.BLUETOOTH_CONNECT,
+                                    Manifest.permission.BLUETOOTH_SCAN
+                                )
+                            )
+                            Toast.makeText(context, "请先授予蓝牙连接权限后再试", Toast.LENGTH_SHORT).show()
+                            return@FilledTonalButton
+                        }
+                        bondedDevices = BluetoothSppClient.getBondedDevices(context)
+                        showBtDialog = true
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("从已配对蓝牙选择", maxLines = 1, softWrap = false)
+                }
+
+                Button(
+                    onClick = { saveAndClosePairing() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("完成", maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+
+    // 底部弹窗 2：后台同步通道管理（Shizuku + 无障碍）
+    if (showChannelSheet) {
+        val channelSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showChannelSheet = false },
+            sheetState = channelSheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "后台同步通道",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                // Shizuku 通道项
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Shizuku 零闪烁直读",
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = when {
+                                    shizukuAuthorized -> "已生效"
+                                    shizukuAlive -> "待授权"
+                                    else -> "未启动"
+                                },
+                                fontSize = 13.sp,
+                                color = if (shizukuAuthorized) {
+                                    if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        if (!shizukuAuthorized) {
+                            FilledTonalButton(
+                                onClick = {
+                                    if (ShizukuClipboardBridge.isBinderAlive()) {
+                                        try {
+                                            Shizuku.requestPermission(1001)
+                                        } catch (_: Throwable) {
+                                            Toast.makeText(context, "请求 Shizuku 授权失败，请检查 Shizuku 状态", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } else {
+                                        val launchIntent = context.packageManager
+                                            .getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                                        if (launchIntent != null) {
+                                            context.startActivity(launchIntent)
+                                        } else {
+                                            Toast.makeText(context, "未检测到 Shizuku 应用", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (shizukuAlive) "授权 Shizuku" else "打开 Shizuku 激活",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 无障碍兜底项
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "无障碍兜底同步",
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (accessibilityEnabled) "已开启" else "未开启",
+                                fontSize = 13.sp,
+                                color = if (accessibilityEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (accessibilityEnabled) "查看无障碍设置" else "前往开启无障碍",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -361,12 +759,87 @@ private fun ClipBridgeScreen() {
             devices = bondedDevices,
             onSelect = { address ->
                 btMac = address
-                prefs.edit().putString("bt_mac", address).apply()
+                persistAndSyncService(newBtMac = address)
                 showBtDialog = false
             },
             onDismiss = { showBtDialog = false }
         )
     }
+}
+
+@Composable
+private fun SettingsRow(
+    title: String,
+    onClick: () -> Unit,
+    trailing: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false
+        )
+        Spacer(Modifier.width(12.dp))
+        trailing()
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.weight(1f)
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = 20.dp),
+        thickness = 0.5.dp,
+        color = MaterialTheme.colorScheme.outlineVariant
+    )
+}
+
+@Composable
+private fun ChevronText() {
+    Text(
+        text = "›",
+        fontSize = 20.sp,
+        fontWeight = FontWeight.Normal,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+    )
 }
 
 @SuppressLint("MissingPermission")
@@ -409,6 +882,28 @@ private fun BondedBluetoothDialog(
             }
         }
     )
+}
+
+private fun openSaveDirectory(context: Context) {
+    val docUri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FClipBridge")
+    val docIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(docUri, "vnd.android.document/directory")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(docIntent)
+        return
+    } catch (_: Exception) {
+    }
+
+    try {
+        val dlIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(dlIntent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "请在系统「文件管理」中查看 Download/ClipBridge", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun applyExcludeFromRecents(context: Context, exclude: Boolean) {

@@ -20,3 +20,8 @@ android-find-x8/local.properties
 # OS / Misc
 .DS_Store
 Thumbs.db
+
+# Android Release Keystore
+*.jks
+*.keystore
+keystore.properties
