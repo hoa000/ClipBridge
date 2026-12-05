@@ -133,6 +133,7 @@ class LanDiscoveryAndWs(
         batchId: String,
         batchIndex: Int,
         batchTotal: Int,
+        batchTotalBytes: Long = -1L,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
@@ -165,13 +166,17 @@ class LanDiscoveryAndWs(
                 }
             }
 
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url("http://$ip:$port/upload")
                 .header("X-ClipBridge-Token", token)
                 .header("X-File-Name", encodedName)
                 .header("X-Batch-Id", batchId)
                 .header("X-Batch-Index", batchIndex.toString())
                 .header("X-Batch-Total", batchTotal.toString())
+            if (batchTotalBytes > 0L) {
+                reqBuilder.header("X-Batch-Total-Bytes", batchTotalBytes.toString())
+            }
+            val req = reqBuilder
                 .post(body)
                 .build()
 

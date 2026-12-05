@@ -4,6 +4,33 @@ using ClipBridge.Win.Transport;
 
 namespace ClipBridge.Win.Core;
 
+public enum TransferDirection
+{
+    Send,
+    Receive
+}
+
+public enum TransferStage
+{
+    Started,
+    InProgress,
+    Completed,
+    Failed
+}
+
+public sealed record TransferProgressInfo(
+    string TransferKey,
+    TransferDirection Direction,
+    bool ViaBluetooth,
+    TransferStage Stage,
+    string FileName,
+    int FileIndex,
+    int TotalFiles,
+    long TransferredBytes,
+    long TotalBytes,
+    double BytesPerSecond = 0,
+    string? Message = null);
+
 public sealed record TransferResult(bool Success, string? ErrorReason = null, bool ViaBluetooth = false);
 
 public sealed class SyncCoordinator : IDisposable
@@ -17,7 +44,7 @@ public sealed class SyncCoordinator : IDisposable
     public string Token { get; }
     public event Action<string>? StatusChanged;
     public event Action<IReadOnlyList<string>>? FilesReceived;
-    public event Action<string, string>? TransferNotice;
+    public event Action<TransferProgressInfo>? TransferProgress;
 
     public SyncCoordinator(AppConfig config)
     {
@@ -30,9 +57,10 @@ public sealed class SyncCoordinator : IDisposable
         _clipboard.LocalClipboardChanged += OnLocalClipboardChanged;
         _lan.FrameReceived += OnRemoteFrameReceived;
         _lan.FilesReceived += OnRemoteFilesReceived;
+        _lan.TransferProgress += OnTransferProgress;
         _bt.FrameReceived += OnRemoteFrameReceived;
         _bt.FilesReceived += OnRemoteFilesReceived;
-        _bt.TransferNotice += (title, text) => _uiContext.Post(_ => TransferNotice?.Invoke(title, text), null);
+        _bt.TransferProgress += OnTransferProgress;
         _lan.ConnectionStateChanged += _ => NotifyStatus();
         _bt.ConnectionStateChanged += _ => NotifyStatus();
     }
@@ -75,6 +103,11 @@ public sealed class SyncCoordinator : IDisposable
             _clipboard.ApplyReceivedFiles(filePaths);
             FilesReceived?.Invoke(filePaths);
         }, null);
+    }
+
+    private void OnTransferProgress(TransferProgressInfo info)
+    {
+        _uiContext.Post(_ => TransferProgress?.Invoke(info), null);
     }
 
     public bool IsLanConnected => _lan.IsConnected;

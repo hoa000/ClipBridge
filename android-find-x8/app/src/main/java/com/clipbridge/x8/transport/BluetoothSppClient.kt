@@ -112,6 +112,7 @@ class BluetoothSppClient(
         fileName: String,
         fileSize: Long,
         mime: String,
+        batchTotalBytes: Long = -1L,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         if (!isConnected) {
@@ -126,6 +127,9 @@ class BluetoothSppClient(
             put("name", fileName)
             put("size", fileSize)
             put("mime", mime)
+            if (batchTotalBytes > 0L) {
+                put("batchTotalBytes", batchTotalBytes)
+            }
         }.toString()
 
         if (!sendFrame(ClipFrame.createFileStart(metaJson))) {

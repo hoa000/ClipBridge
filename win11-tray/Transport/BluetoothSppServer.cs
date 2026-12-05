@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using ClipBridge.Win.Core;
@@ -25,7 +26,7 @@ public sealed class BluetoothSppServer : IDisposable
     public event Action<bool>? ConnectionStateChanged;
     public event Action<ClipFrame>? FrameReceived;
     public event Action<IReadOnlyList<string>>? FilesReceived;
-    public event Action<string, string>? TransferNotice;
+    public event Action<TransferProgressInfo>? TransferProgress;
 
     public BluetoothSppServer(string token, Func<string>? getSaveDirectory = null)
     {
@@ -58,6 +59,10 @@ public sealed class BluetoothSppServer : IDisposable
         var authed = false;
         IncomingBtFile? activeFile = null;
         string? currentBatchId = null;
+        long batchCompletedBytes = 0;
+        long batchTotalBytes = -1;
+        Stopwatch? batchClock = null;
+        long lastProgressEmitTick = 0;
         var batchCompletedPaths = new List<string>();
 
         try
@@ -114,16 +119,37 @@ public sealed class BluetoothSppServer : IDisposable
                                 meta.BatchId,
                                 meta.BatchIndex,
                                 meta.BatchTotal,
+                                sanitizedName,
+                                meta.Size,
                                 finalPath,
                                 fs);
 
-                            if (!string.Equals(currentBatchId, meta.BatchId, StringComparison.Ordinal))
+                            var isNewBatch = !string.Equals(currentBatchId, meta.BatchId, StringComparison.Ordinal) || meta.BatchIndex == 0;
+                            if (isNewBatch)
                             {
                                 currentBatchId = meta.BatchId;
                                 batchCompletedPaths.Clear();
-                                TransferNotice?.Invoke(
-                                    "蓝牙接收文件",
-                                    "正在通过蓝牙传输文件（速度较慢，大文件建议连同一 Wi-Fi）");
+                                batchCompletedBytes = 0;
+                                batchTotalBytes = meta.BatchTotalBytes > 0
+                                    ? meta.BatchTotalBytes
+                                    : (meta.BatchTotal == 1 ? meta.Size : -1);
+                                batchClock = Stopwatch.StartNew();
+                                lastProgressEmitTick = 0;
+
+                                TransferProgress?.Invoke(new TransferProgressInfo(
+                                    TransferKey: meta.BatchId,
+                                    Direction: TransferDirection.Receive,
+                                    ViaBluetooth: true,
+                                    Stage: TransferStage.Started,
+                                    FileName: sanitizedName,
+                                    FileIndex: meta.BatchIndex,
+                                    TotalFiles: meta.BatchTotal,
+                                    TransferredBytes: 0,
+                                    TotalBytes: batchTotalBytes > 0 ? batchTotalBytes : meta.Size));
+                            }
+                            else if (meta.BatchTotalBytes > 0 && batchTotalBytes <= 0)
+                            {
+                                batchTotalBytes = meta.BatchTotalBytes;
                             }
                         }
                         catch (Exception ex)
@@ -139,11 +165,48 @@ public sealed class BluetoothSppServer : IDisposable
                             try
                             {
                                 await activeFile.Stream.WriteAsync(frame.Payload, _cts.Token);
+                                activeFile.ReceivedBytes += frame.Payload.Length;
+
+                                var nowTick = Environment.TickCount64;
+                                if (nowTick - lastProgressEmitTick >= 150)
+                                {
+                                    lastProgressEmitTick = nowTick;
+                                    var totalExpected = batchTotalBytes > 0 ? batchTotalBytes : activeFile.FileSize;
+                                    var transferred = batchTotalBytes > 0
+                                        ? batchCompletedBytes + activeFile.ReceivedBytes
+                                        : activeFile.ReceivedBytes;
+                                    var elapsed = batchClock?.Elapsed.TotalSeconds ?? 0;
+                                    var speed = elapsed >= 0.2 ? (batchCompletedBytes + activeFile.ReceivedBytes) / elapsed : 0;
+
+                                    TransferProgress?.Invoke(new TransferProgressInfo(
+                                        TransferKey: activeFile.BatchId,
+                                        Direction: TransferDirection.Receive,
+                                        ViaBluetooth: true,
+                                        Stage: TransferStage.InProgress,
+                                        FileName: activeFile.FileName,
+                                        FileIndex: activeFile.BatchIndex,
+                                        TotalFiles: activeFile.BatchTotal,
+                                        TransferredBytes: transferred,
+                                        TotalBytes: totalExpected,
+                                        BytesPerSecond: speed));
+                                }
                             }
                             catch (Exception ex)
                             {
                                 AppLogger.LogError("BluetoothSppServer.FileChunk", ex);
+                                var failed = activeFile;
                                 CleanupIncompleteFile(ref activeFile);
+                                TransferProgress?.Invoke(new TransferProgressInfo(
+                                    TransferKey: failed.BatchId,
+                                    Direction: TransferDirection.Receive,
+                                    ViaBluetooth: true,
+                                    Stage: TransferStage.Failed,
+                                    FileName: failed.FileName,
+                                    FileIndex: failed.BatchIndex,
+                                    TotalFiles: failed.BatchTotal,
+                                    TransferredBytes: batchCompletedBytes + failed.ReceivedBytes,
+                                    TotalBytes: batchTotalBytes > 0 ? batchTotalBytes : failed.FileSize,
+                                    Message: $"蓝牙文件写入失败：{ex.Message}"));
                             }
                         }
                         break;
@@ -158,14 +221,19 @@ public sealed class BluetoothSppServer : IDisposable
                                 var completedPath = activeFile.FilePath;
                                 var batchIndex = activeFile.BatchIndex;
                                 var batchTotal = activeFile.BatchTotal;
+                                var completedSize = activeFile.FileSize > 0 ? activeFile.FileSize : activeFile.ReceivedBytes;
                                 activeFile = null;
 
+                                batchCompletedBytes += completedSize;
                                 batchCompletedPaths.Add(completedPath);
                                 if (batchIndex + 1 >= batchTotal || batchCompletedPaths.Count >= batchTotal)
                                 {
                                     var resultPaths = batchCompletedPaths.ToList();
                                     batchCompletedPaths.Clear();
                                     currentBatchId = null;
+                                    batchCompletedBytes = 0;
+                                    batchTotalBytes = -1;
+                                    batchClock = null;
                                     FilesReceived?.Invoke(resultPaths);
                                 }
                             }
@@ -178,9 +246,27 @@ public sealed class BluetoothSppServer : IDisposable
                         break;
 
                     case FrameType.FileAbort:
-                        CleanupIncompleteFile(ref activeFile);
+                        if (activeFile != null)
+                        {
+                            var aborted = activeFile;
+                            CleanupIncompleteFile(ref activeFile);
+                            TransferProgress?.Invoke(new TransferProgressInfo(
+                                TransferKey: aborted.BatchId,
+                                Direction: TransferDirection.Receive,
+                                ViaBluetooth: true,
+                                Stage: TransferStage.Failed,
+                                FileName: aborted.FileName,
+                                FileIndex: aborted.BatchIndex,
+                                TotalFiles: aborted.BatchTotal,
+                                TransferredBytes: batchCompletedBytes + aborted.ReceivedBytes,
+                                TotalBytes: batchTotalBytes > 0 ? batchTotalBytes : aborted.FileSize,
+                                Message: "手机端已取消蓝牙文件传输"));
+                        }
                         batchCompletedPaths.Clear();
                         currentBatchId = null;
+                        batchCompletedBytes = 0;
+                        batchTotalBytes = -1;
+                        batchClock = null;
                         break;
                 }
             }
@@ -191,7 +277,22 @@ public sealed class BluetoothSppServer : IDisposable
         }
         finally
         {
-            CleanupIncompleteFile(ref activeFile);
+            if (activeFile != null)
+            {
+                var interrupted = activeFile;
+                CleanupIncompleteFile(ref activeFile);
+                TransferProgress?.Invoke(new TransferProgressInfo(
+                    TransferKey: interrupted.BatchId,
+                    Direction: TransferDirection.Receive,
+                    ViaBluetooth: true,
+                    Stage: TransferStage.Failed,
+                    FileName: interrupted.FileName,
+                    FileIndex: interrupted.BatchIndex,
+                    TotalFiles: interrupted.BatchTotal,
+                    TransferredBytes: batchCompletedBytes + interrupted.ReceivedBytes,
+                    TotalBytes: batchTotalBytes > 0 ? batchTotalBytes : interrupted.FileSize,
+                    Message: "蓝牙连接中断，文件接收未完成"));
+            }
             if (_activeSocket == socket)
             {
                 _activeSocket = null;
@@ -242,13 +343,29 @@ public sealed class BluetoothSppServer : IDisposable
         await _fileSendLock.WaitAsync(_cts.Token);
         try
         {
+            var fileInfos = validFiles.Select(p => new FileInfo(p)).ToList();
             var batchId = Guid.NewGuid().ToString("N");
-            var totalCount = validFiles.Count;
+            var totalCount = fileInfos.Count;
+            var totalBatchBytes = fileInfos.Sum(f => f.Length);
+            long completedBytes = 0;
+            var clock = Stopwatch.StartNew();
+            long lastEmitTick = 0;
+
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: batchId,
+                Direction: TransferDirection.Send,
+                ViaBluetooth: true,
+                Stage: TransferStage.Started,
+                FileName: fileInfos[0].Name,
+                FileIndex: 0,
+                TotalFiles: totalCount,
+                TransferredBytes: 0,
+                TotalBytes: totalBatchBytes));
 
             for (int index = 0; index < totalCount; index++)
             {
-                var path = validFiles[index];
-                var info = new FileInfo(path);
+                var info = fileInfos[index];
+                var path = info.FullName;
                 var transferId = Guid.NewGuid().ToString("N");
                 var metaJson = JsonSerializer.Serialize(new
                 {
@@ -256,6 +373,7 @@ public sealed class BluetoothSppServer : IDisposable
                     batchId,
                     batchIndex = index,
                     batchTotal = totalCount,
+                    batchTotalBytes = totalBatchBytes,
                     name = info.Name,
                     size = info.Length,
                     mime = GuessMimeType(info.Extension)
@@ -263,9 +381,21 @@ public sealed class BluetoothSppServer : IDisposable
 
                 if (!await SendFrameAsync(ClipFrame.CreateFileStart(metaJson)))
                 {
+                    TransferProgress?.Invoke(new TransferProgressInfo(
+                        TransferKey: batchId,
+                        Direction: TransferDirection.Send,
+                        ViaBluetooth: true,
+                        Stage: TransferStage.Failed,
+                        FileName: info.Name,
+                        FileIndex: index,
+                        TotalFiles: totalCount,
+                        TransferredBytes: completedBytes,
+                        TotalBytes: totalBatchBytes,
+                        Message: "蓝牙发送文件头失败，请检查连接状态"));
                     return false;
                 }
 
+                long sentForFile = 0;
                 try
                 {
                     await using var fs = new FileStream(
@@ -284,14 +414,59 @@ public sealed class BluetoothSppServer : IDisposable
                         var chunk = read == buffer.Length ? buffer : buffer[..read];
                         if (!await SendFrameAsync(ClipFrame.CreateFileChunk(chunk)))
                         {
+                            TransferProgress?.Invoke(new TransferProgressInfo(
+                                TransferKey: batchId,
+                                Direction: TransferDirection.Send,
+                                ViaBluetooth: true,
+                                Stage: TransferStage.Failed,
+                                FileName: info.Name,
+                                FileIndex: index,
+                                TotalFiles: totalCount,
+                                TransferredBytes: completedBytes + sentForFile,
+                                TotalBytes: totalBatchBytes,
+                                Message: "蓝牙连接中断，文件发送未完成"));
                             return false;
+                        }
+                        sentForFile += read;
+
+                        var nowTick = Environment.TickCount64;
+                        if (nowTick - lastEmitTick >= 150)
+                        {
+                            lastEmitTick = nowTick;
+                            var totalSent = completedBytes + sentForFile;
+                            var elapsed = clock.Elapsed.TotalSeconds;
+                            var speed = elapsed >= 0.2 ? totalSent / elapsed : 0;
+                            TransferProgress?.Invoke(new TransferProgressInfo(
+                                TransferKey: batchId,
+                                Direction: TransferDirection.Send,
+                                ViaBluetooth: true,
+                                Stage: TransferStage.InProgress,
+                                FileName: info.Name,
+                                FileIndex: index,
+                                TotalFiles: totalCount,
+                                TransferredBytes: totalSent,
+                                TotalBytes: totalBatchBytes,
+                                BytesPerSecond: speed));
                         }
                     }
 
                     if (!await SendFrameAsync(ClipFrame.CreateFileEnd(transferId)))
                     {
+                        TransferProgress?.Invoke(new TransferProgressInfo(
+                            TransferKey: batchId,
+                            Direction: TransferDirection.Send,
+                            ViaBluetooth: true,
+                            Stage: TransferStage.Failed,
+                            FileName: info.Name,
+                            FileIndex: index,
+                            TotalFiles: totalCount,
+                            TransferredBytes: completedBytes + sentForFile,
+                            TotalBytes: totalBatchBytes,
+                            Message: "蓝牙发送完成标记失败"));
                         return false;
                     }
+
+                    completedBytes += info.Length;
                 }
                 catch (Exception ex)
                 {
@@ -300,9 +475,36 @@ public sealed class BluetoothSppServer : IDisposable
                     {
                         await SendFrameAsync(ClipFrame.CreateFileAbort(transferId));
                     }
+                    TransferProgress?.Invoke(new TransferProgressInfo(
+                        TransferKey: batchId,
+                        Direction: TransferDirection.Send,
+                        ViaBluetooth: true,
+                        Stage: TransferStage.Failed,
+                        FileName: info.Name,
+                        FileIndex: index,
+                        TotalFiles: totalCount,
+                        TransferredBytes: completedBytes + sentForFile,
+                        TotalBytes: totalBatchBytes,
+                        Message: $"蓝牙发送失败：{ex.Message}"));
                     return false;
                 }
             }
+
+            var finalSummary = totalCount == 1
+                ? $"已通过蓝牙发送「{fileInfos[0].Name}」到 OPPO Find X8"
+                : $"已通过蓝牙发送 {totalCount} 个文件到 OPPO Find X8";
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: batchId,
+                Direction: TransferDirection.Send,
+                ViaBluetooth: true,
+                Stage: TransferStage.Completed,
+                FileName: fileInfos[^1].Name,
+                FileIndex: totalCount - 1,
+                TotalFiles: totalCount,
+                TransferredBytes: totalBatchBytes,
+                TotalBytes: totalBatchBytes,
+                BytesPerSecond: clock.Elapsed.TotalSeconds >= 0.2 ? totalBatchBytes / clock.Elapsed.TotalSeconds : 0,
+                Message: finalSummary));
 
             return true;
         }
@@ -337,7 +539,9 @@ public sealed class BluetoothSppServer : IDisposable
         var batchIndex = root.TryGetProperty("batchIndex", out var idxEl) ? idxEl.GetInt32() : 0;
         var batchTotal = root.TryGetProperty("batchTotal", out var totEl) ? Math.Max(1, totEl.GetInt32()) : 1;
         var name = root.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "bt_file.bin" : "bt_file.bin";
-        return new FileStartMeta(transferId, batchId, batchIndex, batchTotal, name);
+        var size = root.TryGetProperty("size", out var sizeEl) && sizeEl.TryGetInt64(out var parsedSize) ? parsedSize : -1L;
+        var batchTotalBytes = root.TryGetProperty("batchTotalBytes", out var btbEl) && btbEl.TryGetInt64(out var parsedBtb) ? parsedBtb : -1L;
+        return new FileStartMeta(transferId, batchId, batchIndex, batchTotal, name, size, batchTotalBytes);
     }
 
     private static string SanitizeFileName(string? rawName)
@@ -419,12 +623,33 @@ public sealed class BluetoothSppServer : IDisposable
         _activeSocket?.Dispose();
     }
 
-    private sealed record FileStartMeta(string TransferId, string BatchId, int BatchIndex, int BatchTotal, string Name);
-    private sealed record IncomingBtFile(
+    private sealed record FileStartMeta(
         string TransferId,
         string BatchId,
         int BatchIndex,
         int BatchTotal,
-        string FilePath,
-        FileStream Stream);
+        string Name,
+        long Size,
+        long BatchTotalBytes);
+
+    private sealed class IncomingBtFile(
+        string transferId,
+        string batchId,
+        int batchIndex,
+        int batchTotal,
+        string fileName,
+        long fileSize,
+        string filePath,
+        FileStream stream)
+    {
+        public string TransferId { get; } = transferId;
+        public string BatchId { get; } = batchId;
+        public int BatchIndex { get; } = batchIndex;
+        public int BatchTotal { get; } = batchTotal;
+        public string FileName { get; } = fileName;
+        public long FileSize { get; } = fileSize;
+        public string FilePath { get; } = filePath;
+        public FileStream Stream { get; } = stream;
+        public long ReceivedBytes { get; set; }
+    }
 }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Security;
 using ClipBridge.Win.Core;
 using ClipBridge.Win.Transport;
@@ -15,6 +16,9 @@ public sealed class TrayApplicationContext : ApplicationContext
     private const string AppRegName = "ClipBridgeWin";
     private const string ContextMenuKeyPath = @"Software\Classes\*\shell\ClipBridgeSendToPhone";
     private const string ToastAppId = "ClipBridge.Win";
+    private const string TransferToastGroup = "clipbridge-transfer";
+    private const string SendToastTag = "cb-send";
+    private const string ReceiveToastTag = "cb-recv";
 
     private readonly AppConfig _config;
     private readonly NotifyIcon _trayIcon;
@@ -23,6 +27,8 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly SyncCoordinator _coordinator;
     private readonly LocalIpcServer _ipcServer;
+    private readonly Dictionary<string, long> _lastProgressToastTicks = new(StringComparer.Ordinal);
+    private uint _progressSeq;
 
     public TrayApplicationContext()
     {
@@ -79,13 +85,15 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _coordinator.FilesReceived += files =>
         {
+            _lastProgressToastTicks.Remove(ReceiveToastTag);
+            RestoreTrayTooltip();
             var tip = files.Count == 1
                 ? $"已接收「{Path.GetFileName(files[0])}」，可直接 Ctrl+V 粘贴"
                 : $"已接收 {files.Count} 个文件，可直接 Ctrl+V 粘贴";
-            ShowBalloon("文件接收完成", tip);
+            ShowBalloon("文件接收完成", tip, toastTag: ReceiveToastTag, toastGroup: TransferToastGroup);
         };
 
-        _coordinator.TransferNotice += (title, text) => ShowBalloon(title, text);
+        _coordinator.TransferProgress += HandleTransferProgress;
 
         _ipcServer.FilesRequested += files => _ = HandleOutgoingFilesAsync(files);
         _ipcServer.TextRequested += text => _ = HandleOutgoingTextAsync(text);
@@ -121,33 +129,17 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var viaBluetooth = !_coordinator.IsLanConnected && _coordinator.IsBluetoothConnected;
-        if (viaBluetooth)
-        {
-            ShowBalloon("蓝牙发送文件", "正在通过蓝牙传输文件（速度较慢，大文件建议连同一 Wi-Fi）");
-        }
-
         var result = await _coordinator.SendFilesToPhoneAsync(files);
-        if (result.Success)
+        if (!result.Success)
         {
-            if (result.ViaBluetooth)
-            {
-                var tip = files.Count == 1
-                    ? $"已通过蓝牙发送「{Path.GetFileName(files[0])}」到 OPPO Find X8"
-                    : $"已通过蓝牙发送 {files.Count} 个文件到 OPPO Find X8";
-                ShowBalloon("蓝牙发送完成", tip);
-            }
-            else
-            {
-                var tip = files.Count == 1
-                    ? $"正在发送「{Path.GetFileName(files[0])}」到 OPPO Find X8"
-                    : $"正在发送 {files.Count} 个文件到 OPPO Find X8";
-                ShowBalloon("已发起文件传输", tip);
-            }
-        }
-        else
-        {
-            ShowBalloon("分享失败", result.ErrorReason ?? "文件发送失败，请检查连接状态", ToolTipIcon.Warning);
+            _lastProgressToastTicks.Remove(SendToastTag);
+            RestoreTrayTooltip();
+            ShowBalloon(
+                "分享失败",
+                result.ErrorReason ?? "文件发送失败，请检查连接状态",
+                ToolTipIcon.Warning,
+                toastTag: SendToastTag,
+                toastGroup: TransferToastGroup);
         }
     }
 
@@ -261,10 +253,132 @@ public sealed class TrayApplicationContext : ApplicationContext
         return key?.GetValue(AppRegName) != null;
     }
 
-    private void ShowBalloon(string title, string text, ToolTipIcon icon = ToolTipIcon.None)
+    private void HandleTransferProgress(TransferProgressInfo info)
+    {
+        var tag = info.Direction == TransferDirection.Send ? SendToastTag : ReceiveToastTag;
+        var headerTitle = (info.Direction, info.ViaBluetooth) switch
+        {
+            (TransferDirection.Send, true) => "蓝牙发送文件到 OPPO Find X8",
+            (TransferDirection.Send, false) => "正在发送文件到 OPPO Find X8",
+            (TransferDirection.Receive, true) => "蓝牙接收来自 OPPO Find X8 的文件",
+            _ => "正在接收来自 OPPO Find X8 的文件"
+        };
+
+        var fileLabel = info.TotalFiles > 1
+            ? $"[{info.FileIndex + 1}/{info.TotalFiles}] {info.FileName}"
+            : info.FileName;
+
+        switch (info.Stage)
+        {
+            case TransferStage.Started:
+            {
+                _lastProgressToastTicks[tag] = Environment.TickCount64;
+                var status = info.ViaBluetooth ? "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi）" : "准备传输...";
+                var (valStr, displayStr, pct) = FormatProgressValues(info);
+                UpdateTrayTransferTooltip(info.Direction, pct);
+                TryShowProgressToast(tag, headerTitle, fileLabel, valStr, displayStr, status);
+                break;
+            }
+            case TransferStage.InProgress:
+            {
+                var now = Environment.TickCount64;
+                if (_lastProgressToastTicks.TryGetValue(tag, out var lastTick) && now - lastTick < 250)
+                {
+                    return;
+                }
+                _lastProgressToastTicks[tag] = now;
+                var status = info.ViaBluetooth
+                    ? "蓝牙传输中（大文件建议连同一 Wi-Fi）"
+                    : (info.Direction == TransferDirection.Send ? "局域网发送中..." : "局域网接收中...");
+                var (valStr, displayStr, pct) = FormatProgressValues(info);
+                UpdateTrayTransferTooltip(info.Direction, pct);
+                TryUpdateProgressToast(tag, fileLabel, valStr, displayStr, status);
+                break;
+            }
+            case TransferStage.Completed:
+            {
+                _lastProgressToastTicks.Remove(tag);
+                RestoreTrayTooltip();
+                var title = info.Direction == TransferDirection.Send
+                    ? (info.ViaBluetooth ? "蓝牙发送完成" : "文件发送完成")
+                    : "文件接收完成";
+                var text = info.Message ?? (info.TotalFiles == 1
+                    ? $"已完成「{info.FileName}」"
+                    : $"已完成 {info.TotalFiles} 个文件");
+                ShowBalloon(title, text, toastTag: tag, toastGroup: TransferToastGroup);
+                break;
+            }
+            case TransferStage.Failed:
+            {
+                _lastProgressToastTicks.Remove(tag);
+                RestoreTrayTooltip();
+                var title = info.Direction == TransferDirection.Send ? "文件发送失败" : "文件接收失败";
+                ShowBalloon(
+                    title,
+                    info.Message ?? "连接中断，文件传输未完成",
+                    ToolTipIcon.Warning,
+                    toastTag: tag,
+                    toastGroup: TransferToastGroup);
+                break;
+            }
+        }
+    }
+
+    private static (string Value, string Display, int? Percent) FormatProgressValues(TransferProgressInfo info)
+    {
+        var speedPart = FormatSpeed(info.BytesPerSecond);
+        if (info.TotalBytes > 0)
+        {
+            var ratio = Math.Clamp((double)info.TransferredBytes / info.TotalBytes, 0.0, 1.0);
+            var pct = (int)Math.Round(ratio * 100);
+            var valueStr = ratio.ToString("0.00", CultureInfo.InvariantCulture);
+            var display = string.IsNullOrEmpty(speedPart) ? $"{pct}%" : $"{pct}% · {speedPart}";
+            return (valueStr, display, pct);
+        }
+
+        var sizePart = FormatBytes(info.TransferredBytes);
+        var indDisplay = string.IsNullOrEmpty(speedPart) ? sizePart : $"{sizePart} · {speedPart}";
+        return ("indeterminate", indDisplay, null);
+    }
+
+    private static string FormatSpeed(double bytesPerSecond)
+    {
+        if (bytesPerSecond <= 0) return string.Empty;
+        if (bytesPerSecond >= 1024 * 1024) return $"{bytesPerSecond / (1024 * 1024):0.1} MB/s";
+        if (bytesPerSecond >= 1024) return $"{bytesPerSecond / 1024:0.0} KB/s";
+        return $"{bytesPerSecond:0} B/s";
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024 * 1024):0.2} GB";
+        if (bytes >= 1024L * 1024) return $"{bytes / (1024.0 * 1024):0.1} MB";
+        if (bytes >= 1024L) return $"{bytes / 1024.0:0.0} KB";
+        return $"{bytes} B";
+    }
+
+    private void UpdateTrayTransferTooltip(TransferDirection direction, int? percent)
+    {
+        var action = direction == TransferDirection.Send ? "发送中" : "接收中";
+        var text = percent.HasValue ? $"ClipBridge - {action} {percent.Value}%" : $"ClipBridge - {action}";
+        _trayIcon.Text = text[..Math.Min(63, text.Length)];
+    }
+
+    private void RestoreTrayTooltip()
+    {
+        var text = $"ClipBridge - {_coordinator.CurrentStatusText}";
+        _trayIcon.Text = text[..Math.Min(63, text.Length)];
+    }
+
+    private void ShowBalloon(
+        string title,
+        string text,
+        ToolTipIcon icon = ToolTipIcon.None,
+        string? toastTag = null,
+        string? toastGroup = null)
     {
         var displayTitle = icon is ToolTipIcon.Warning or ToolTipIcon.Error ? $"⚠ {title}" : title;
-        if (TryShowNativeToast(displayTitle, text))
+        if (TryShowNativeToast(displayTitle, text, toastTag, toastGroup))
         {
             return;
         }
@@ -289,7 +403,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private static bool TryShowNativeToast(string title, string text)
+    private static bool TryShowNativeToast(string title, string text, string? tag = null, string? group = null)
     {
         try
         {
@@ -302,12 +416,81 @@ public sealed class TrayApplicationContext : ApplicationContext
             {
                 SuppressPopup = false
             };
+            if (!string.IsNullOrEmpty(tag)) toast.Tag = tag;
+            if (!string.IsNullOrEmpty(group)) toast.Group = group;
             ToastNotificationManager.CreateToastNotifier(ToastAppId).Show(toast);
             return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    private void TryShowProgressToast(
+        string tag,
+        string headerTitle,
+        string progressTitle,
+        string progressValue,
+        string progressValueString,
+        string progressStatus)
+    {
+        try
+        {
+            var safeHeader = SecurityElement.Escape(headerTitle) ?? string.Empty;
+            var xml = new XmlDocument();
+            xml.LoadXml(
+                $"<toast><visual><binding template=\"ToastGeneric\"><text>{safeHeader}</text>" +
+                "<progress title=\"{progressTitle}\" value=\"{progressValue}\" valueStringOverride=\"{progressValueString}\" status=\"{progressStatus}\" />" +
+                "</binding></visual><audio silent=\"true\" /></toast>");
+            var data = new NotificationData
+            {
+                SequenceNumber = ++_progressSeq
+            };
+            data.Values["progressTitle"] = progressTitle;
+            data.Values["progressValue"] = progressValue;
+            data.Values["progressValueString"] = progressValueString;
+            data.Values["progressStatus"] = progressStatus;
+
+            var toast = new ToastNotification(xml)
+            {
+                Tag = tag,
+                Group = TransferToastGroup,
+                Data = data,
+                SuppressPopup = false
+            };
+            ToastNotificationManager.CreateToastNotifier(ToastAppId).Show(toast);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.TryShowProgressToast", ex);
+        }
+    }
+
+    private void TryUpdateProgressToast(
+        string tag,
+        string progressTitle,
+        string progressValue,
+        string progressValueString,
+        string progressStatus)
+    {
+        try
+        {
+            var data = new NotificationData
+            {
+                SequenceNumber = ++_progressSeq
+            };
+            data.Values["progressTitle"] = progressTitle;
+            data.Values["progressValue"] = progressValue;
+            data.Values["progressValueString"] = progressValueString;
+            data.Values["progressStatus"] = progressStatus;
+
+            ToastNotificationManager.CreateToastNotifier(ToastAppId)
+                .Update(data, tag, TransferToastGroup);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.TryUpdateProgressToast", ex);
         }
     }
 

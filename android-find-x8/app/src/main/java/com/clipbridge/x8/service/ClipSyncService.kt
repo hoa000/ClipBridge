@@ -108,6 +108,9 @@ class ClipSyncService : Service() {
 
     private val btReceiveLock = Any()
     private var btReceiveSession: BtReceiveSession? = null
+    private var btBatchId: String? = null
+    private var btBatchCompletedBytes: Long = 0L
+    private var btBatchTotalBytes: Long = -1L
 
     override fun onCreate() {
         super.onCreate()
@@ -371,6 +374,7 @@ class ClipSyncService : Service() {
                             batchId = batchId,
                             batchIndex = index,
                             batchTotal = totalCount,
+                            batchTotalBytes = totalBatchBytes,
                             onProgress = { sentBytes, fileSize ->
                                 val pct = when {
                                     totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
@@ -393,6 +397,7 @@ class ClipSyncService : Service() {
                             fileName = meta.name,
                             fileSize = meta.size,
                             mime = mime,
+                            batchTotalBytes = totalBatchBytes,
                             onProgress = { sentBytes, fileSize ->
                                 val pct = when {
                                     totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
@@ -445,24 +450,15 @@ class ClipSyncService : Service() {
         viaBluetooth: Boolean,
         force: Boolean
     ) {
-        val pct = percent.coerceIn(0, 100)
-        // 用数字等宽空格(\u2007)补齐为固定 5 字符等宽（4 数字宽 + %），视觉右对齐且胶囊不抖动
-        val capsule = when {
-            pct < 10 -> "\u2007\u2007\u2007$pct%"
-            pct < 100 -> "\u2007\u2007$pct%"
-            else -> "\u2007100%"
-        }
-        val baseDetail = if (totalCount == 1) {
-            "正在发送 $fileName ($pct%)"
-        } else {
-            "[${index + 1}/$totalCount] $fileName · $pct%"
-        }
-        val detail = if (viaBluetooth) {
-            "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi）· $baseDetail"
-        } else {
-            baseDetail
-        }
-        emitProgress(capsule, detail, pct, force)
+        emitTransferProgress(
+            verb = "正在发送",
+            fileName = fileName,
+            index = index,
+            totalCount = totalCount,
+            percent = percent,
+            viaBluetooth = viaBluetooth,
+            force = force
+        )
     }
 
     private fun showFluidCloudEvent(
@@ -661,6 +657,7 @@ class ClipSyncService : Service() {
                 val batchTotal = obj.optInt("batchTotal", 1).coerceAtLeast(1)
                 val fileName = obj.optString("name").ifBlank { "bt_file_${batchIndex + 1}.bin" }
                 val fileSize = obj.optLong("size", -1L)
+                val incomingBatchTotalBytes = obj.optLong("batchTotalBytes", -1L)
                 val mime = obj.optString("mime").ifBlank { "application/octet-stream" }
 
                 val values = ContentValues().apply {
@@ -677,9 +674,18 @@ class ClipSyncService : Service() {
                         throw IllegalStateException("无法打开写入流")
                     }
 
+                val isNewBatch = batchId.isBlank() || batchId != btBatchId || batchIndex == 0
+                if (isNewBatch) {
+                    btBatchId = batchId.ifBlank { null }
+                    btBatchCompletedBytes = 0L
+                    btBatchTotalBytes = if (incomingBatchTotalBytes > 0L) incomingBatchTotalBytes else -1L
+                    notifier.resetProgress()
+                } else if (incomingBatchTotalBytes > 0L && btBatchTotalBytes <= 0L) {
+                    btBatchTotalBytes = incomingBatchTotalBytes
+                }
+
                 restoreJob?.cancel()
                 isUploading = true
-                notifier.resetProgress()
 
                 btReceiveSession = BtReceiveSession(
                     transferId = transferId,
@@ -692,7 +698,7 @@ class ClipSyncService : Service() {
                     outputStream = out
                 )
 
-                val initPct = if (fileSize > 0L) 0 else ((batchIndex * 100) / batchTotal).coerceIn(0, 99)
+                val initPct = computeBtReceivePercent(receivedInFile = 0L, fileSize = fileSize, batchIndex = batchIndex, batchTotal = batchTotal)
                 emitTransferProgress(
                     verb = "正在接收",
                     fileName = fileName,
@@ -703,6 +709,7 @@ class ClipSyncService : Service() {
                     force = true
                 )
             } catch (e: Exception) {
+                resetBtBatchStateLocked()
                 isUploading = false
                 notifier.resetProgress()
                 showFluidCloudEvent("未接收", "蓝牙接收初始化失败：${e.message ?: "未知错误"}")
@@ -718,11 +725,12 @@ class ClipSyncService : Service() {
                     session.outputStream.write(frame.payload)
                     session.receivedBytes += frame.payload.size
                 }
-                val pct = if (session.fileSize > 0L) {
-                    ((session.receivedBytes * 100L) / session.fileSize).toInt().coerceIn(0, 100)
-                } else {
-                    ((session.batchIndex * 100) / session.batchTotal).coerceIn(0, 99)
-                }
+                val pct = computeBtReceivePercent(
+                    receivedInFile = session.receivedBytes,
+                    fileSize = session.fileSize,
+                    batchIndex = session.batchIndex,
+                    batchTotal = session.batchTotal
+                )
                 emitTransferProgress(
                     verb = "正在接收",
                     fileName = session.fileName,
@@ -734,6 +742,7 @@ class ClipSyncService : Service() {
                 )
             } catch (e: Exception) {
                 cleanupBtReceiveSessionLocked(deletePending = true)
+                resetBtBatchStateLocked()
                 isUploading = false
                 notifier.resetProgress()
                 showFluidCloudEvent("未接收", "蓝牙写入失败：${e.message ?: "存储异常"}")
@@ -759,18 +768,31 @@ class ClipSyncService : Service() {
                 finishedName = session.fileName
                 finishedTotal = session.batchTotal
                 isBatchDone = session.batchIndex + 1 >= session.batchTotal
+                val fileCompletedBytes = if (session.fileSize > 0L) session.fileSize else session.receivedBytes
+                btBatchCompletedBytes += fileCompletedBytes
+                val endPct = if (isBatchDone) {
+                    100
+                } else {
+                    computeBtReceivePercent(
+                        receivedInFile = 0L,
+                        fileSize = -1L,
+                        batchIndex = session.batchIndex + 1,
+                        batchTotal = session.batchTotal
+                    )
+                }
                 emitTransferProgress(
                     verb = "正在接收",
                     fileName = session.fileName,
                     index = session.batchIndex,
                     totalCount = session.batchTotal,
-                    percent = 100,
+                    percent = endPct,
                     viaBluetooth = true,
-                    force = true
+                    force = isBatchDone
                 )
             } catch (e: Exception) {
                 try { session.outputStream.close() } catch (_: Exception) {}
                 try { contentResolver.delete(session.targetUri, null, null) } catch (_: Exception) {}
+                resetBtBatchStateLocked()
                 isUploading = false
                 notifier.resetProgress()
                 showFluidCloudEvent("未接收", "蓝牙保存失败：${e.message ?: "存储异常"}")
@@ -778,6 +800,7 @@ class ClipSyncService : Service() {
             }
 
             if (isBatchDone) {
+                resetBtBatchStateLocked()
                 isUploading = false
                 notifier.resetProgress()
             }
@@ -793,11 +816,31 @@ class ClipSyncService : Service() {
         }
     }
 
+    private fun computeBtReceivePercent(
+        receivedInFile: Long,
+        fileSize: Long,
+        batchIndex: Int,
+        batchTotal: Int
+    ): Int {
+        return when {
+            btBatchTotalBytes > 0L -> (((btBatchCompletedBytes + receivedInFile) * 100L) / btBatchTotalBytes).toInt()
+            fileSize > 0L -> ((receivedInFile * 100L) / fileSize).toInt()
+            else -> ((batchIndex * 100) / batchTotal.coerceAtLeast(1))
+        }.coerceIn(0, 100)
+    }
+
+    private fun resetBtBatchStateLocked() {
+        btBatchId = null
+        btBatchCompletedBytes = 0L
+        btBatchTotalBytes = -1L
+    }
+
     private fun abortBtReceiveIfActive(reason: String) {
         val hadActive: Boolean
         synchronized(btReceiveLock) {
             hadActive = btReceiveSession != null
             cleanupBtReceiveSessionLocked(deletePending = true)
+            resetBtBatchStateLocked()
             if (hadActive) {
                 isUploading = false
                 notifier.resetProgress()
@@ -904,7 +947,7 @@ class ClipSyncService : Service() {
 
                 if (errorMsg == null) {
                     emitTransferProgress("正在接收", offers.last().name, totalCount - 1, totalCount, 100, force = true)
-                    delay(200L)
+                    delay(250L)
                 }
             } finally {
                 isUploading = false

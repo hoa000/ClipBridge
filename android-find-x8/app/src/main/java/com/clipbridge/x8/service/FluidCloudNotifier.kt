@@ -156,8 +156,9 @@ class FluidCloudNotifier(private val context: Context) {
     }
 
     /**
-     * 传输数字进度刷新：严格按 600ms 时间节流（另放行起止 0%/100%），只展示百分比数字。
+     * 传输数字进度刷新：按 200ms 时间节流（另放行起止 0%/100% 与 force），保持极简胶囊数字展示。
      */
+    @Synchronized
     fun updateProgress(
         capsuleText: String,
         detailText: String,
@@ -170,7 +171,7 @@ class FluidCloudNotifier(private val context: Context) {
         val changed = clamped != lastProgressPct
         val shouldEmit = force ||
             lastProgressPct < 0 ||
-            (changed && (clamped == 100 || (now - lastProgressTs >= 600L)))
+            (changed && (clamped == 100 || (now - lastProgressTs >= 200L)))
 
         if (!shouldEmit) return false
 
@@ -187,6 +188,7 @@ class FluidCloudNotifier(private val context: Context) {
         return true
     }
 
+    @Synchronized
     fun resetProgress() {
         lastProgressTs = 0L
         lastProgressPct = -1

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -37,6 +38,7 @@ public sealed class LanWebSocketServer : IDisposable
     public event Action<bool>? ConnectionStateChanged;
     public event Action<ClipFrame>? FrameReceived;
     public event Action<IReadOnlyList<string>>? FilesReceived;
+    public event Action<TransferProgressInfo>? TransferProgress;
 
     public LanWebSocketServer(string token, Func<string>? getSaveDirectory = null)
     {
@@ -292,7 +294,19 @@ public sealed class LanWebSocketServer : IDisposable
     {
         if (!IsConnected || filePaths.Count == 0) return false;
 
-        var offerItems = new List<object>();
+        var validInfos = new List<FileInfo>();
+        foreach (var rawPath in filePaths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath)) continue;
+            validInfos.Add(new FileInfo(rawPath));
+        }
+
+        if (validInfos.Count == 0) return false;
+
+        var batchId = Guid.NewGuid().ToString("N");
+        var totalBatchBytes = validInfos.Sum(f => f.Length);
+        var batch = new OutgoingBatch(batchId, validInfos.Count, totalBatchBytes);
+        var offerItems = new List<object>(validInfos.Count);
         var now = DateTime.UtcNow;
 
         lock (_outgoingLock)
@@ -300,12 +314,17 @@ public sealed class LanWebSocketServer : IDisposable
             var stale = _outgoingFiles.Where(kv => kv.Value.ExpiresAt < now).Select(kv => kv.Key).ToList();
             foreach (var key in stale) _outgoingFiles.Remove(key);
 
-            foreach (var rawPath in filePaths)
+            for (int i = 0; i < validInfos.Count; i++)
             {
-                if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath)) continue;
-                var info = new FileInfo(rawPath);
+                var info = validInfos[i];
                 var id = Guid.NewGuid().ToString("N");
-                _outgoingFiles[id] = new OutgoingFileEntry(info.FullName, now.AddMinutes(30));
+                _outgoingFiles[id] = new OutgoingFileEntry(
+                    info.FullName,
+                    info.Name,
+                    info.Length,
+                    i,
+                    batch,
+                    now.AddMinutes(30));
                 offerItems.Add(new
                 {
                     id,
@@ -316,14 +335,26 @@ public sealed class LanWebSocketServer : IDisposable
             }
         }
 
-        if (offerItems.Count == 0) return false;
-
         var json = JsonSerializer.Serialize(new
         {
-            batchId = Guid.NewGuid().ToString("N"),
+            batchId,
             files = offerItems
         });
-        return await SendAsync(ClipFrame.CreateFileOffer(json));
+        var sent = await SendAsync(ClipFrame.CreateFileOffer(json));
+        if (sent)
+        {
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: batchId,
+                Direction: TransferDirection.Send,
+                ViaBluetooth: false,
+                Stage: TransferStage.Started,
+                FileName: validInfos[0].Name,
+                FileIndex: 0,
+                TotalFiles: validInfos.Count,
+                TransferredBytes: 0,
+                TotalBytes: totalBatchBytes));
+        }
+        return sent;
     }
 
     private async Task HandleFileDownloadAsync(
@@ -339,24 +370,28 @@ public sealed class LanWebSocketServer : IDisposable
             return;
         }
 
-        string? filePath = null;
+        OutgoingFileEntry? entry = null;
         lock (_outgoingLock)
         {
-            if (_outgoingFiles.TryGetValue(fileId, out var entry) && entry.ExpiresAt >= DateTime.UtcNow)
+            if (_outgoingFiles.TryGetValue(fileId, out var found) && found.ExpiresAt >= DateTime.UtcNow)
             {
-                filePath = entry.FullPath;
+                entry = found;
             }
         }
 
-        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        if (entry == null || string.IsNullOrEmpty(entry.FullPath) || !File.Exists(entry.FullPath))
         {
             await WriteHttpResponseAsync(stream, "404 Not Found", "File not found or expired", ct);
             return;
         }
 
+        var batch = entry.Batch;
+        var batchCompletedBefore = Interlocked.Read(ref batch.CompletedBytes);
+        long sentForFile = 0;
+
         try
         {
-            var info = new FileInfo(filePath);
+            var info = new FileInfo(entry.FullPath);
             var header =
                 "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: application/octet-stream\r\n" +
@@ -366,7 +401,7 @@ public sealed class LanWebSocketServer : IDisposable
             await stream.WriteAsync(headerBytes, ct);
 
             await using var fs = new FileStream(
-                filePath,
+                entry.FullPath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite,
@@ -374,21 +409,102 @@ public sealed class LanWebSocketServer : IDisposable
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
 
             var buffer = new byte[UploadBufferSize];
+            long lastEmitTick = 0;
             while (true)
             {
                 int read = await fs.ReadAsync(buffer, ct);
                 if (read <= 0) break;
                 await stream.WriteAsync(buffer.AsMemory(0, read), ct);
+                sentForFile += read;
+
+                var nowTick = Environment.TickCount64;
+                if (nowTick - lastEmitTick >= 150)
+                {
+                    lastEmitTick = nowTick;
+                    var totalSent = batchCompletedBefore + sentForFile;
+                    var elapsedSec = batch.Clock.Elapsed.TotalSeconds;
+                    var speed = elapsedSec >= 0.2 ? totalSent / elapsedSec : 0;
+                    TransferProgress?.Invoke(new TransferProgressInfo(
+                        TransferKey: batch.BatchId,
+                        Direction: TransferDirection.Send,
+                        ViaBluetooth: false,
+                        Stage: TransferStage.InProgress,
+                        FileName: entry.FileName,
+                        FileIndex: entry.FileIndex,
+                        TotalFiles: batch.TotalFiles,
+                        TransferredBytes: totalSent,
+                        TotalBytes: batch.TotalBytes,
+                        BytesPerSecond: speed));
+                }
             }
             await stream.FlushAsync(ct);
+
+            var newCompletedBytes = Interlocked.Add(ref batch.CompletedBytes, info.Length);
+            var newCompletedFiles = Interlocked.Increment(ref batch.CompletedFiles);
+            var doneElapsed = batch.Clock.Elapsed.TotalSeconds;
+            var doneSpeed = doneElapsed >= 0.2 ? newCompletedBytes / doneElapsed : 0;
+
+            if (newCompletedFiles >= batch.TotalFiles)
+            {
+                var summary = batch.TotalFiles == 1
+                    ? $"已发送「{entry.FileName}」到 OPPO Find X8"
+                    : $"已发送 {batch.TotalFiles} 个文件到 OPPO Find X8";
+                TransferProgress?.Invoke(new TransferProgressInfo(
+                    TransferKey: batch.BatchId,
+                    Direction: TransferDirection.Send,
+                    ViaBluetooth: false,
+                    Stage: TransferStage.Completed,
+                    FileName: entry.FileName,
+                    FileIndex: entry.FileIndex,
+                    TotalFiles: batch.TotalFiles,
+                    TransferredBytes: batch.TotalBytes,
+                    TotalBytes: batch.TotalBytes,
+                    BytesPerSecond: doneSpeed,
+                    Message: summary));
+            }
+            else
+            {
+                TransferProgress?.Invoke(new TransferProgressInfo(
+                    TransferKey: batch.BatchId,
+                    Direction: TransferDirection.Send,
+                    ViaBluetooth: false,
+                    Stage: TransferStage.InProgress,
+                    FileName: entry.FileName,
+                    FileIndex: entry.FileIndex,
+                    TotalFiles: batch.TotalFiles,
+                    TransferredBytes: newCompletedBytes,
+                    TotalBytes: batch.TotalBytes,
+                    BytesPerSecond: doneSpeed));
+            }
         }
         catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
         {
-            // 客户端取消或断开
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: batch.BatchId,
+                Direction: TransferDirection.Send,
+                ViaBluetooth: false,
+                Stage: TransferStage.Failed,
+                FileName: entry.FileName,
+                FileIndex: entry.FileIndex,
+                TotalFiles: batch.TotalFiles,
+                TransferredBytes: batchCompletedBefore + sentForFile,
+                TotalBytes: batch.TotalBytes,
+                Message: "局域网连接中断，文件发送未完成"));
         }
         catch (Exception ex)
         {
             AppLogger.LogError("LanWebSocketServer.HandleFileDownloadAsync", ex);
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: batch.BatchId,
+                Direction: TransferDirection.Send,
+                ViaBluetooth: false,
+                Stage: TransferStage.Failed,
+                FileName: entry.FileName,
+                FileIndex: entry.FileIndex,
+                TotalFiles: batch.TotalFiles,
+                TransferredBytes: batchCompletedBefore + sentForFile,
+                TotalBytes: batch.TotalBytes,
+                Message: $"文件发送失败：{ex.Message}"));
         }
     }
 
@@ -449,6 +565,32 @@ public sealed class LanWebSocketServer : IDisposable
 
         headers.TryGetValue("X-File-Name", out var rawName);
         var sanitizedName = SanitizeFileName(rawName);
+        headers.TryGetValue("X-Batch-Id", out var batchId);
+        int batchIndex = headers.TryGetValue("X-Batch-Index", out var idxStr) && int.TryParse(idxStr, out var idx) ? idx : 0;
+        int batchTotal = headers.TryGetValue("X-Batch-Total", out var totStr) && int.TryParse(totStr, out var tot) ? Math.Max(1, tot) : 1;
+        long batchTotalBytes = headers.TryGetValue("X-Batch-Total-Bytes", out var btbStr) && long.TryParse(btbStr, out var btb) && btb > 0
+            ? btb
+            : (batchTotal == 1 ? contentLength : -1);
+        var transferKey = !string.IsNullOrWhiteSpace(batchId) ? batchId : Guid.NewGuid().ToString("N");
+
+        var (batchClock, batchCompletedBefore, resolvedBatchTotalBytes) = BeginReceiveBatchProgress(
+            batchId, batchTotal, batchTotalBytes);
+        var totalExpectedBytes = resolvedBatchTotalBytes > 0 ? resolvedBatchTotalBytes : contentLength;
+
+        if (batchIndex == 0 || batchTotal == 1)
+        {
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: transferKey,
+                Direction: TransferDirection.Receive,
+                ViaBluetooth: false,
+                Stage: TransferStage.Started,
+                FileName: sanitizedName,
+                FileIndex: batchIndex,
+                TotalFiles: batchTotal,
+                TransferredBytes: batchCompletedBefore,
+                TotalBytes: totalExpectedBytes));
+        }
+
         var saveDir = _getSaveDirectory();
         if (string.IsNullOrWhiteSpace(saveDir))
         {
@@ -459,6 +601,31 @@ public sealed class LanWebSocketServer : IDisposable
         string? finalPath = null;
         FileStream? fileStream = null;
         var completed = false;
+        long receivedForFile = 0;
+        long lastEmitTick = 0;
+
+        void OnBytesReceived(long totalFileBytes)
+        {
+            receivedForFile = totalFileBytes;
+            var nowTick = Environment.TickCount64;
+            if (nowTick - lastEmitTick < 150) return;
+            lastEmitTick = nowTick;
+
+            var transferred = resolvedBatchTotalBytes > 0 ? batchCompletedBefore + totalFileBytes : totalFileBytes;
+            var elapsedSec = batchClock.Elapsed.TotalSeconds;
+            var speed = elapsedSec >= 0.2 ? (batchCompletedBefore + totalFileBytes) / elapsedSec : 0;
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: transferKey,
+                Direction: TransferDirection.Receive,
+                ViaBluetooth: false,
+                Stage: TransferStage.InProgress,
+                FileName: sanitizedName,
+                FileIndex: batchIndex,
+                TotalFiles: batchTotal,
+                TransferredBytes: transferred,
+                TotalBytes: totalExpectedBytes,
+                BytesPerSecond: speed));
+        }
 
         try
         {
@@ -466,11 +633,11 @@ public sealed class LanWebSocketServer : IDisposable
 
             if (isChunked)
             {
-                await CopyChunkedBodyAsync(stream, fileStream, ct);
+                receivedForFile = await CopyChunkedBodyAsync(stream, fileStream, OnBytesReceived, ct);
             }
             else
             {
-                await CopyFixedLengthBodyAsync(stream, fileStream, contentLength, ct);
+                receivedForFile = await CopyFixedLengthBodyAsync(stream, fileStream, contentLength, OnBytesReceived, ct);
             }
 
             await fileStream.FlushAsync(ct);
@@ -480,15 +647,22 @@ public sealed class LanWebSocketServer : IDisposable
 
             await WriteHttpResponseAsync(stream, "200 OK", "OK", ct);
 
-            headers.TryGetValue("X-Batch-Id", out var batchId);
-            int batchIndex = headers.TryGetValue("X-Batch-Index", out var idxStr) && int.TryParse(idxStr, out var idx) ? idx : 0;
-            int batchTotal = headers.TryGetValue("X-Batch-Total", out var totStr) && int.TryParse(totStr, out var tot) ? tot : 1;
-
-            CompleteBatchFile(batchId, batchIndex, batchTotal, finalPath);
+            CompleteBatchFile(batchId, batchIndex, batchTotal, finalPath, receivedForFile);
         }
         catch (Exception ex)
         {
             AppLogger.LogError("LanWebSocketServer.HandleFileUploadAsync", ex);
+            TransferProgress?.Invoke(new TransferProgressInfo(
+                TransferKey: transferKey,
+                Direction: TransferDirection.Receive,
+                ViaBluetooth: false,
+                Stage: TransferStage.Failed,
+                FileName: sanitizedName,
+                FileIndex: batchIndex,
+                TotalFiles: batchTotal,
+                TransferredBytes: resolvedBatchTotalBytes > 0 ? batchCompletedBefore + receivedForFile : receivedForFile,
+                TotalBytes: totalExpectedBytes,
+                Message: "局域网连接中断，文件接收未完成"));
             try { await WriteHttpResponseAsync(stream, "500 Internal Server Error", "Upload failed", ct); } catch { }
         }
         finally
@@ -504,14 +678,16 @@ public sealed class LanWebSocketServer : IDisposable
         }
     }
 
-    private static async Task CopyFixedLengthBodyAsync(
+    private static async Task<long> CopyFixedLengthBodyAsync(
         NetworkStream input,
         FileStream output,
         long contentLength,
+        Action<long>? onProgress,
         CancellationToken ct)
     {
         var buffer = new byte[UploadBufferSize];
         long remaining = contentLength;
+        long totalRead = 0;
         while (remaining > 0)
         {
             int toRead = (int)Math.Min(buffer.Length, remaining);
@@ -522,15 +698,20 @@ public sealed class LanWebSocketServer : IDisposable
             }
             await output.WriteAsync(buffer.AsMemory(0, read), ct);
             remaining -= read;
+            totalRead += read;
+            onProgress?.Invoke(totalRead);
         }
+        return totalRead;
     }
 
-    private static async Task CopyChunkedBodyAsync(
+    private static async Task<long> CopyChunkedBodyAsync(
         NetworkStream input,
         FileStream output,
+        Action<long>? onProgress,
         CancellationToken ct)
     {
         var buffer = new byte[UploadBufferSize];
+        long totalRead = 0;
         while (true)
         {
             var sizeLine = await ReadAsciiLineAsync(input, ct)
@@ -561,6 +742,8 @@ public sealed class LanWebSocketServer : IDisposable
                 if (read == 0) throw new EndOfStreamException("Unexpected EOF inside chunk.");
                 await output.WriteAsync(buffer.AsMemory(0, read), ct);
                 remaining -= read;
+                totalRead += read;
+                onProgress?.Invoke(totalRead);
             }
 
             // 读取块末尾的 \r\n
@@ -570,6 +753,7 @@ public sealed class LanWebSocketServer : IDisposable
                 throw new EndOfStreamException("Unexpected EOF after chunk.");
             }
         }
+        return totalRead;
     }
 
     private static async Task<string?> ReadAsciiLineAsync(NetworkStream stream, CancellationToken ct)
@@ -669,7 +853,34 @@ public sealed class LanWebSocketServer : IDisposable
         return cleaned.Length > 180 ? cleaned[..180] : cleaned;
     }
 
-    private void CompleteBatchFile(string? batchId, int batchIndex, int batchTotal, string filePath)
+    private (Stopwatch Clock, long CompletedBytes, long BatchTotalBytes) BeginReceiveBatchProgress(
+        string? batchId,
+        int batchTotal,
+        long batchTotalBytes)
+    {
+        if (batchTotal <= 1 || string.IsNullOrWhiteSpace(batchId))
+        {
+            return (Stopwatch.StartNew(), 0L, batchTotalBytes);
+        }
+
+        lock (_batchLock)
+        {
+            if (!_batches.TryGetValue(batchId, out var batch))
+            {
+                batch = new UploadBatch(batchTotal, batchTotalBytes);
+                _batches[batchId] = batch;
+            }
+            else if (batchTotalBytes > 0 && batch.TotalBytes <= 0)
+            {
+                batch.TotalBytes = batchTotalBytes;
+            }
+
+            batch.UpdatedAt = DateTime.UtcNow;
+            return (batch.Clock, batch.CompletedBytes, batch.TotalBytes);
+        }
+    }
+
+    private void CompleteBatchFile(string? batchId, int batchIndex, int batchTotal, string filePath, long fileBytes)
     {
         if (batchTotal <= 1 || string.IsNullOrWhiteSpace(batchId))
         {
@@ -687,11 +898,12 @@ public sealed class LanWebSocketServer : IDisposable
 
             if (!_batches.TryGetValue(batchId, out var batch))
             {
-                batch = new UploadBatch(batchTotal);
+                batch = new UploadBatch(batchTotal, -1);
                 _batches[batchId] = batch;
             }
 
             batch.UpdatedAt = DateTime.UtcNow;
+            batch.CompletedBytes += Math.Max(0, fileBytes);
             batch.Items.Add((batchIndex, filePath));
 
             if (batch.Items.Count >= batch.Total)
@@ -1072,11 +1284,30 @@ public sealed class LanWebSocketServer : IDisposable
 
     private sealed record HttpRequestHead(string Method, string Path, Dictionary<string, string> Headers);
 
-    private sealed record OutgoingFileEntry(string FullPath, DateTime ExpiresAt);
+    private sealed class OutgoingBatch(string batchId, int totalFiles, long totalBytes)
+    {
+        public string BatchId { get; } = batchId;
+        public int TotalFiles { get; } = totalFiles;
+        public long TotalBytes { get; } = totalBytes;
+        public Stopwatch Clock { get; } = Stopwatch.StartNew();
+        public long CompletedBytes;
+        public int CompletedFiles;
+    }
 
-    private sealed class UploadBatch(int total)
+    private sealed record OutgoingFileEntry(
+        string FullPath,
+        string FileName,
+        long FileSize,
+        int FileIndex,
+        OutgoingBatch Batch,
+        DateTime ExpiresAt);
+
+    private sealed class UploadBatch(int total, long totalBytes)
     {
         public int Total { get; } = total;
+        public long TotalBytes { get; set; } = totalBytes;
+        public long CompletedBytes { get; set; }
+        public Stopwatch Clock { get; } = Stopwatch.StartNew();
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
         public List<(int Index, string Path)> Items { get; } = new();
     }
