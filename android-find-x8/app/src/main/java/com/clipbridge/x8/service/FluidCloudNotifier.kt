@@ -105,7 +105,7 @@ class FluidCloudNotifier(private val context: Context) {
         ).build()
 
         val cleanTitleTag = capsuleText.trim('\u2007', ' ')
-        val titleText = if (detailText.isBlank()) "ClipBridge" else "ClipBridge · $cleanTitleTag"
+        val titleText = "ClipBridge · $cleanTitleTag"
         val channelId = if (alert) ALERT_CHANNEL_ID else CHANNEL_ID
         val builder = Notification.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_clip_copy)

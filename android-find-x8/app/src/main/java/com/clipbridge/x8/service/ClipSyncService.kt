@@ -121,6 +121,7 @@ class ClipSyncService : Service() {
         lan = LanDiscoveryAndWs(
             onStateChanged = { connected, ip ->
                 if (isServiceDestroyed) return@LanDiscoveryAndWs
+                val wasConnected = lanConnectedFlag
                 lanConnectedFlag = connected
                 if (connected) {
                     if (manualIp.isBlank() && !ip.isNullOrBlank()) {
@@ -139,7 +140,7 @@ class ClipSyncService : Service() {
                             force = true
                         )
                     }
-                } else if (!isUploading) {
+                } else if (!isUploading && wasConnected && !bt.isConnected) {
                     publishState(
                         capsule = "待连接",
                         uiDetail = "Wi-Fi 断开，正在尝试重连或切蓝牙...",
@@ -156,6 +157,7 @@ class ClipSyncService : Service() {
             context = this,
             onStateChanged = { connected ->
                 if (isServiceDestroyed) return@BluetoothSppClient
+                val wasConnected = btConnectedFlag
                 btConnectedFlag = connected
                 if (!connected) {
                     abortBtReceiveIfActive("蓝牙连接已断开")
@@ -168,7 +170,7 @@ class ClipSyncService : Service() {
                             notifDetail = "",
                             force = true
                         )
-                    } else if (!lan.isConnected) {
+                    } else if (!lan.isConnected && wasConnected) {
                         publishState(
                             capsule = "待连接",
                             uiDetail = "等待 Win11 上线...",
@@ -460,9 +462,7 @@ class ClipSyncService : Service() {
         } else {
             baseDetail
         }
-        if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force)) {
-            _state.value = SyncUiState(true, "$pct%", detail)
-        }
+        emitProgress(capsule, detail, pct, force)
     }
 
     private fun showFluidCloudEvent(
@@ -970,6 +970,10 @@ class ClipSyncService : Service() {
         } else {
             baseDetail
         }
+        emitProgress(capsule, detail, pct, force)
+    }
+
+    private fun emitProgress(capsule: String, detail: String, pct: Int, force: Boolean) {
         if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force)) {
             _state.value = SyncUiState(true, "$pct%", detail)
         }

@@ -24,6 +24,9 @@ object ShizukuClipboardBridge {
     @Volatile
     private var cachedGetMethod: Method? = null
 
+    @Volatile
+    private var cachedSetMethod: Method? = null
+
     fun ensureHiddenApiExempted() {
         if (hiddenApiExempted) return
         try {
@@ -53,6 +56,30 @@ object ShizukuClipboardBridge {
     fun invalidateCache() {
         cachedProxy = null
         cachedGetMethod = null
+        cachedSetMethod = null
+    }
+
+    fun writePrimaryClip(clip: ClipData): Boolean {
+        if (!isAuthorized()) return false
+        ensureHiddenApiExempted()
+
+        return try {
+            val (proxy, method) = getOrCreateSetClipboardMethod() ?: return false
+            val callingPkg = try {
+                if (Shizuku.getUid() == 0) "android" else "com.android.shell"
+            } catch (_: Throwable) {
+                "com.android.shell"
+            }
+
+            val args = buildArgsForMethod(method, callingPkg, clip)
+            method.invoke(proxy, *args)
+            true
+        } catch (e: Throwable) {
+            if (e.cause is RemoteException || e is RemoteException) {
+                invalidateCache()
+            }
+            false
+        }
     }
 
     fun readPrimaryClip(): ClipData? {
@@ -77,32 +104,54 @@ object ShizukuClipboardBridge {
         }
     }
 
-    private fun getOrCreateClipboardMethod(): Pair<Any, Method>? {
+    private fun getOrCreateProxy(): Any? {
         val existingProxy = cachedProxy
-        val existingMethod = cachedGetMethod
-        if (existingProxy != null && existingMethod != null) {
-            return existingProxy to existingMethod
-        }
+        if (existingProxy != null) return existingProxy
 
         val rawBinder = SystemServiceHelper.getSystemService("clipboard") ?: return null
         val wrappedBinder = ShizukuBinderWrapper(rawBinder)
         val stubClass = Class.forName("android.content.IClipboard\$Stub")
         val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
         val proxy = asInterface.invoke(null, wrappedBinder) ?: return null
+        cachedProxy = proxy
+        return proxy
+    }
+
+    private fun getOrCreateClipboardMethod(): Pair<Any, Method>? {
+        val proxy = getOrCreateProxy() ?: return null
+        val existingMethod = cachedGetMethod
+        if (existingMethod != null) {
+            return proxy to existingMethod
+        }
 
         val methods = proxy.javaClass.methods.filter { it.name == "getPrimaryClip" }
         val method = methods.maxByOrNull { it.parameterCount } ?: return null
         method.isAccessible = true
-
-        cachedProxy = proxy
         cachedGetMethod = method
         return proxy to method
     }
 
-    private fun buildArgsForMethod(method: Method, callingPkg: String): Array<Any?> {
+    private fun getOrCreateSetClipboardMethod(): Pair<Any, Method>? {
+        val proxy = getOrCreateProxy() ?: return null
+        val existingMethod = cachedSetMethod
+        if (existingMethod != null) {
+            return proxy to existingMethod
+        }
+
+        val methods = proxy.javaClass.methods.filter {
+            it.name == "setPrimaryClip" && it.parameterTypes.firstOrNull() == ClipData::class.java
+        }
+        val method = methods.maxByOrNull { it.parameterCount } ?: return null
+        method.isAccessible = true
+        cachedSetMethod = method
+        return proxy to method
+    }
+
+    private fun buildArgsForMethod(method: Method, callingPkg: String, clip: ClipData? = null): Array<Any?> {
         var stringIndex = 0
         return method.parameterTypes.map { paramType ->
             when (paramType) {
+                ClipData::class.java -> clip
                 String::class.java -> {
                     val value = if (stringIndex == 0) callingPkg else null
                     stringIndex++

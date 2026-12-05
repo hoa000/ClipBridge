@@ -127,13 +127,22 @@ class AndroidClipboardManager(
         synchronized(lock) {
             lastRemoteHash = frame.hashHex
             lastRemoteTs = System.currentTimeMillis()
-            lastLocalHash = frame.hashHex
         }
 
+        var written = false
         when (frame.type) {
             FrameType.TEXT -> {
                 val text = frame.payload.toString(Charsets.UTF_8)
-                cm.setPrimaryClip(ClipData.newPlainText("ClipBridge", text))
+                val clip = ClipData.newPlainText("ClipBridge", text)
+                // 优先走 Shizuku 后台直写，规避 ColorOS 17 后台静默拦截 setPrimaryClip
+                written = ShizukuClipboardBridge.writePrimaryClip(clip)
+                if (!written) {
+                    try {
+                        cm.setPrimaryClip(clip)
+                        written = true
+                    } catch (_: Exception) {
+                    }
+                }
             }
             FrameType.IMAGE -> {
                 // 落盘到缓存目录并通过 FileProvider 写 URI，规避 Binder 1MB 上限
@@ -145,9 +154,30 @@ class AndroidClipboardManager(
                     "${context.packageName}.fileprovider",
                     file
                 )
-                cm.setPrimaryClip(ClipData.newUri(context.contentResolver, "ClipBridgeImage", uri))
+                val clip = ClipData.newUri(context.contentResolver, "ClipBridgeImage", uri)
+                try {
+                    cm.setPrimaryClip(clip)
+                    written = true
+                } catch (_: Exception) {
+                    written = ShizukuClipboardBridge.writePrimaryClip(clip)
+                }
             }
             else -> Unit
+        }
+
+        if (written) {
+            val verified = if (ShizukuClipboardBridge.isAuthorized() && frame.type == FrameType.TEXT) {
+                val readBack = ShizukuClipboardBridge.readPrimaryClip()
+                val actualText = readBack?.let { extractFullText(it) }
+                actualText != null && ClipFrame.createText(actualText).hashHex == frame.hashHex
+            } else {
+                true
+            }
+            if (verified) {
+                synchronized(lock) {
+                    lastLocalHash = frame.hashHex
+                }
+            }
         }
     }
 
