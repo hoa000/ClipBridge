@@ -17,8 +17,9 @@ import com.clipbridge.x8.clipboard.ShizukuClipboardBridge
 import com.clipbridge.x8.protocol.ClipFrame
 import com.clipbridge.x8.protocol.FrameType
 import com.clipbridge.x8.transport.BluetoothSppClient
+import com.clipbridge.x8.transport.CloudRelayClient
 import com.clipbridge.x8.transport.LanDiscoveryAndWs
-import org.json.JSONObject
+import com.clipbridge.x8.transport.TransportChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,13 +32,15 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 import java.io.OutputStream
 import java.util.UUID
 
 data class SyncUiState(
     val running: Boolean = false,
     val modeLabel: String = "未启动",
-    val detail: String = "点击下方开关启动同步"
+    val detail: String = "点击下方开关启动同步",
+    val channel: TransportChannel = TransportChannel.NONE
 )
 
 class ClipSyncService : Service() {
@@ -48,8 +51,19 @@ class ClipSyncService : Service() {
         const val EXTRA_SHARED_TEXT = "shared_text"
         const val EXTRA_TOKEN = "token"
         const val EXTRA_MANUAL_IP = "manual_ip"
+        const val EXTRA_MESH_IP = "mesh_ip"
         const val EXTRA_BT_MAC = "bt_mac"
         const val EXTRA_FLUID_CLOUD = "fluid_cloud"
+        const val EXTRA_RELAY_ENABLED = "relay_enabled"
+        const val EXTRA_RELAY_URL = "relay_url"
+        const val EXTRA_RELAY_PASSPHRASE = "relay_passphrase"
+
+        private const val USB_HOST = "127.0.0.1"
+        private const val DEFAULT_PORT = 45888
+        private const val USB_PROBE_INTERVAL_MS = 5_000L
+        private const val LAN_PROBE_INTERVAL_MS = 15_000L
+        private const val MESH_PROBE_INTERVAL_MS = 15_000L
+        private const val DEDUP_WINDOW_MS = 5_000L
 
         private val _state = MutableStateFlow(SyncUiState())
         val state: StateFlow<SyncUiState> = _state
@@ -58,14 +72,12 @@ class ClipSyncService : Service() {
         private var instance: ClipSyncService? = null
 
         @Volatile
-        private var lanConnectedFlag: Boolean = false
-
-        @Volatile
-        private var btConnectedFlag: Boolean = false
+        private var activeChannelFlag: TransportChannel = TransportChannel.NONE
 
         fun isRunning(): Boolean = instance != null
-        fun isLanConnected(): Boolean = lanConnectedFlag
-        fun isAnyConnected(): Boolean = lanConnectedFlag || btConnectedFlag
+        fun currentChannel(): TransportChannel = activeChannelFlag
+        fun isLanConnected(): Boolean = activeChannelFlag.isDirectTcp
+        fun isAnyConnected(): Boolean = activeChannelFlag != TransportChannel.NONE
 
         fun triggerClipboardPush(isManual: Boolean) {
             instance?.pushCurrentClipboard(isManual)
@@ -85,17 +97,35 @@ class ClipSyncService : Service() {
         }
     }
 
+    private sealed class SendFrameResult {
+        data class Sent(val channel: TransportChannel) : SendFrameResult()
+        data class CloudTooLarge(val notice: String) : SendFrameResult()
+        data object BtImageUnsupported : SendFrameResult()
+        data object NotConnected : SendFrameResult()
+        data object Failed : SendFrameResult()
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uploadMutex = Mutex()
+    private val remoteDedupLock = Any()
+    private val recentRemoteHashes = HashMap<String, Long>()
+
     private lateinit var notifier: FluidCloudNotifier
     private lateinit var clipboard: AndroidClipboardManager
     private lateinit var lan: LanDiscoveryAndWs
+    private lateinit var cloud: CloudRelayClient
     private lateinit var bt: BluetoothSppClient
 
     private var token = ""
     private var manualIp = ""
+    private var meshIp = ""
     private var btMac = ""
     private var fluidCloudEnabled = true
+    private var relayEnabled = true
+    private var relayUrl = CloudRelayClient.DEFAULT_RELAY_URL
+    private var relayPassphrase = ""
+
+    private var hasStartedForeground = false
     private var loopJob: Job? = null
     private var shizukuWatchJob: Job? = null
     private var restoreJob: Job? = null
@@ -121,67 +151,51 @@ class ClipSyncService : Service() {
             onLocalClip = { frame -> handleLocalClip(frame, isManual = false) },
             onSensitiveSkipped = { showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过") }
         )
+
         lan = LanDiscoveryAndWs(
-            onStateChanged = { connected, ip ->
+            onStateChanged = { connected, ip, channel ->
                 if (isServiceDestroyed) return@LanDiscoveryAndWs
-                val wasConnected = lanConnectedFlag
-                lanConnectedFlag = connected
                 if (connected) {
-                    if (manualIp.isBlank() && !ip.isNullOrBlank()) {
+                    if (channel == TransportChannel.LAN && manualIp.isBlank() && !ip.isNullOrBlank()) {
                         manualIp = ip
                         getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
                             .edit()
                             .putString("manual_ip", ip)
                             .apply()
                     }
-                    bt.disconnect() // Wi-Fi 恢复后自动退出蓝牙兜底
-                    if (!isUploading) {
-                        publishState(
-                            capsule = "局域网",
-                            uiDetail = "剪切板支持文本及10MB以内图片（超长文本请长按粘贴），其余请走系统分享",
-                            notifDetail = "",
-                            force = true
-                        )
-                    }
-                } else if (!isUploading && wasConnected && !bt.isConnected) {
-                    publishState(
-                        capsule = "待连接",
-                        uiDetail = "Wi-Fi 断开，正在尝试重连或切蓝牙...",
-                        notifDetail = "",
-                        force = true
-                    )
+                    // 高优先级通道连接成功后，自动断开云端中转与蓝牙以省电省流量
+                    cloud.stop()
+                    bt.disconnect()
                 }
+                refreshActiveChannelAndNotify()
             },
             onFrameReceived = { frame ->
                 if (!isServiceDestroyed) handleRemoteClip(frame)
             }
         )
+
+        cloud = CloudRelayClient(
+            onStateChanged = { connected ->
+                if (isServiceDestroyed) return@CloudRelayClient
+                if (connected && !lan.isConnected && !isUploading) {
+                    // 云端优先级高于蓝牙，连上后自动断开蓝牙兜底
+                    bt.disconnect()
+                }
+                refreshActiveChannelAndNotify()
+            },
+            onFrameReceived = { frame ->
+                if (!isServiceDestroyed) handleRemoteClip(frame)
+            }
+        )
+
         bt = BluetoothSppClient(
             context = this,
             onStateChanged = { connected ->
                 if (isServiceDestroyed) return@BluetoothSppClient
-                val wasConnected = btConnectedFlag
-                btConnectedFlag = connected
                 if (!connected) {
                     abortBtReceiveIfActive("蓝牙连接已断开")
                 }
-                if (!isUploading) {
-                    if (connected && !lan.isConnected) {
-                        publishState(
-                            capsule = "蓝牙",
-                            uiDetail = "剪切板仅支持纯文本（超长文本请长按粘贴），图片及其他内容请走系统分享",
-                            notifDetail = "",
-                            force = true
-                        )
-                    } else if (!lan.isConnected && wasConnected) {
-                        publishState(
-                            capsule = "待连接",
-                            uiDetail = "等待 Win11 上线...",
-                            notifDetail = "",
-                            force = true
-                        )
-                    }
-                }
+                refreshActiveChannelAndNotify()
             },
             onFrameReceived = { frame ->
                 if (!isServiceDestroyed) handleRemoteClip(frame)
@@ -195,13 +209,18 @@ class ClipSyncService : Service() {
                 val uris = extractClipDataUris(intent)
                 if (uris.isEmpty()) return START_STICKY
 
-                if (!lan.isConnected && !bt.isConnected) {
-                    showFluidCloudEvent("未分享", "未连接到 Win11 电脑（局域网与蓝牙均未连接）", holdMs = 6500L, alert = true)
-                    showToast("请先启动同步并连接 Win11 电脑")
-                    return START_STICKY
+                when {
+                    lan.isConnected || bt.isConnected -> scope.launch { uploadFilesBatch(uris) }
+                    cloud.isConnected -> {
+                        val notice = cloud.limitNoticeText
+                        showFluidCloudEvent("未分享", notice, holdMs = 6500L, alert = true)
+                        showToast(notice)
+                    }
+                    else -> {
+                        showFluidCloudEvent("未分享", "未连接到 Win11 电脑（所有通道均未连接）", holdMs = 6500L, alert = true)
+                        showToast("请先启动同步并连接 Win11 电脑")
+                    }
                 }
-
-                scope.launch { uploadFilesBatch(uris) }
                 return START_STICKY
             }
             ACTION_SEND_SHARED_TEXT -> {
@@ -217,37 +236,121 @@ class ClipSyncService : Service() {
         }
 
         val prefs = getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
-        token = intent?.getStringExtra(EXTRA_TOKEN) ?: prefs.getString("token", "").orEmpty()
-        manualIp = intent?.getStringExtra(EXTRA_MANUAL_IP) ?: prefs.getString("manual_ip", "").orEmpty()
-        btMac = intent?.getStringExtra(EXTRA_BT_MAC) ?: prefs.getString("bt_mac", "").orEmpty()
+        val oldToken = token
+        val oldManualIp = manualIp
+        val oldMeshIp = meshIp
+        val oldRelayEnabled = relayEnabled
+        val oldRelayUrl = relayUrl
+        val oldRelayPass = relayPassphrase
+
+        token = (intent?.getStringExtra(EXTRA_TOKEN) ?: prefs.getString("token", "").orEmpty()).trim()
+        manualIp = (intent?.getStringExtra(EXTRA_MANUAL_IP) ?: prefs.getString("manual_ip", "").orEmpty()).trim()
+        meshIp = (intent?.getStringExtra(EXTRA_MESH_IP) ?: prefs.getString("mesh_ip", "").orEmpty()).trim()
+        btMac = (intent?.getStringExtra(EXTRA_BT_MAC) ?: prefs.getString("bt_mac", "").orEmpty()).trim()
         fluidCloudEnabled = if (intent != null && intent.hasExtra(EXTRA_FLUID_CLOUD)) {
             intent.getBooleanExtra(EXTRA_FLUID_CLOUD, true)
         } else {
             prefs.getBoolean("fluid_cloud", true)
         }
-
-        val initNotification = notifier.buildNotification(
-            capsuleText = "待连接",
-            detailText = "",
-            enableFluidCloud = fluidCloudEnabled
+        relayEnabled = if (intent != null && intent.hasExtra(EXTRA_RELAY_ENABLED)) {
+            intent.getBooleanExtra(EXTRA_RELAY_ENABLED, true)
+        } else {
+            prefs.getBoolean("relay_enabled", true)
+        }
+        relayUrl = CloudRelayClient.normalizeUrl(
+            if (intent != null && intent.hasExtra(EXTRA_RELAY_URL)) {
+                intent.getStringExtra(EXTRA_RELAY_URL)
+            } else {
+                prefs.getString("relay_url", CloudRelayClient.DEFAULT_RELAY_URL)
+            }
         )
-        startForeground(
-            FluidCloudNotifier.NOTIFICATION_ID,
-            initNotification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        )
+        relayPassphrase = (if (intent != null && intent.hasExtra(EXTRA_RELAY_PASSPHRASE)) {
+            intent.getStringExtra(EXTRA_RELAY_PASSPHRASE).orEmpty()
+        } else {
+            prefs.getString("relay_passphrase", "").orEmpty()
+        }).trim()
 
-        clipboard.start()
-        _state.value = SyncUiState(true, "待连接", "正在搜索 Win11 电脑...")
-        startDualModeLoop()
-        startShizukuWatchLoop()
+        if (!hasStartedForeground) {
+            val initNotification = notifier.buildNotification(
+                capsuleText = "待连接",
+                detailText = "",
+                enableFluidCloud = fluidCloudEnabled
+            )
+            try {
+                startForeground(
+                    FluidCloudNotifier.NOTIFICATION_ID,
+                    initNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } catch (_: Exception) {
+                _state.value = SyncUiState(false, "未启动", "前台服务启动受限，请点开应用主页重试", TransportChannel.NONE)
+                ClipSyncTileService.requestUpdate(this)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            hasStartedForeground = true
+            clipboard.start()
+            _state.value = SyncUiState(true, "待连接", "正在搜索 Win11 电脑...", TransportChannel.NONE)
+            ClipSyncTileService.requestUpdate(this)
+            startMultiChannelLoop()
+            startShizukuWatchLoop()
+        } else {
+            // 配置热更新：按需平滑重连受影响的通道
+            if (token != oldToken) {
+                lan.disconnect()
+                bt.disconnect()
+                cloud.stop()
+            } else {
+                if (lan.isConnected && lan.connectedChannel == TransportChannel.LAN &&
+                    manualIp.isNotBlank() && manualIp != oldManualIp
+                ) {
+                    lan.disconnect()
+                }
+                if (lan.isConnected && lan.connectedChannel == TransportChannel.MESH && meshIp != oldMeshIp) {
+                    lan.disconnect()
+                }
+                if (!relayEnabled) {
+                    cloud.stop()
+                } else if (cloud.isActiveDesired &&
+                    (relayUrl != oldRelayUrl || relayPassphrase != oldRelayPass || !oldRelayEnabled)
+                ) {
+                    cloud.stop()
+                    if (!lan.isConnected && token.isNotBlank()) {
+                        cloud.start(relayUrl, token, relayPassphrase)
+                    }
+                }
+            }
+            restoreSteadyStateNotification()
+        }
+
         return START_STICKY
+    }
+
+    private fun computeActiveChannel(): TransportChannel {
+        if (lan.isConnected) {
+            return when (lan.connectedChannel) {
+                TransportChannel.USB,
+                TransportChannel.LAN,
+                TransportChannel.MESH -> lan.connectedChannel
+                else -> TransportChannel.LAN
+            }
+        }
+        if (cloud.isConnected) return TransportChannel.CLOUD_RELAY
+        if (bt.isConnected) return TransportChannel.BLUETOOTH
+        return TransportChannel.NONE
+    }
+
+    private fun refreshActiveChannelAndNotify() {
+        val current = computeActiveChannel()
+        activeChannelFlag = current
+        if (!isUploading) {
+            restoreSteadyStateNotification()
+        }
     }
 
     private fun startShizukuWatchLoop() {
         shizukuWatchJob?.cancel()
         shizukuWatchJob = scope.launch {
-            // 先静默记录启动前的剪切板哈希为基线，避免一开开关就把旧内容推送出去
             clipboard.seedBaselineIfEmpty()
             while (isActive && !isServiceDestroyed) {
                 if (isAnyConnected() && !isUploading && ShizukuClipboardBridge.isAuthorized()) {
@@ -260,62 +363,44 @@ class ClipSyncService : Service() {
 
     private fun pushViaShizuku(isManual: Boolean) {
         when (val result = clipboard.readViaShizukuOnly(allowDuplicate = isManual)) {
-            is ClipReadResult.FrameReady -> {
-                handleLocalClip(result.frame, isManual = isManual)
-            }
-            ClipReadResult.SensitiveSkipped -> {
-                showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过")
-            }
-            ClipReadResult.ImageTooLarge -> {
-                showFluidCloudEvent("未推送", "图片超过 10MB 上限，请改用系统分享发送")
-            }
+            is ClipReadResult.FrameReady -> handleLocalClip(result.frame, isManual = isManual)
+            ClipReadResult.SensitiveSkipped -> showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过")
+            ClipReadResult.ImageTooLarge -> showFluidCloudEvent("未推送", "图片超过 10MB 上限，请改用系统分享发送")
             ClipReadResult.Empty -> {
-                if (isManual) {
-                    showFluidCloudEvent("未推送", "当前剪切板为空或无支持内容")
-                }
+                if (isManual) showFluidCloudEvent("未推送", "当前剪切板为空或无支持内容")
             }
             ClipReadResult.UnchangedOrEcho -> Unit
         }
     }
 
-    /**
-     * 在主线程（获得窗口焦点时）读取系统剪切板并推送至 Win11，结果实时反馈到流体云。
-     */
     fun pushCurrentClipboard(isManual: Boolean) {
         when (val result = clipboard.readPrimaryClip(allowDuplicate = isManual)) {
-            is ClipReadResult.FrameReady -> {
-                handleLocalClip(result.frame, isManual = isManual)
-            }
-            ClipReadResult.SensitiveSkipped -> {
-                showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过")
-            }
-            ClipReadResult.ImageTooLarge -> {
-                showFluidCloudEvent("未推送", "图片超过 10MB 上限，请改用系统分享发送")
-            }
+            is ClipReadResult.FrameReady -> handleLocalClip(result.frame, isManual = isManual)
+            ClipReadResult.SensitiveSkipped -> showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过")
+            ClipReadResult.ImageTooLarge -> showFluidCloudEvent("未推送", "图片超过 10MB 上限，请改用系统分享发送")
             ClipReadResult.Empty -> {
-                if (isManual) {
-                    showFluidCloudEvent("未推送", "当前剪切板为空或无支持内容")
-                }
+                if (isManual) showFluidCloudEvent("未推送", "当前剪切板为空或无支持内容")
             }
-            ClipReadResult.UnchangedOrEcho -> {
-                // 自动触发时内容未变化，保持当前常驻状态不打扰
-            }
+            ClipReadResult.UnchangedOrEcho -> Unit
         }
     }
 
     private fun sendSharedText(text: String) {
         val frame = ClipFrame.createText(text)
-        val sent = trySendFrame(frame)
-        if (sent) {
-            val preview = text.replace('\n', ' ').take(18)
-            showFluidCloudEvent("已分享", "已分享文字到电脑：$preview")
-        } else {
-            val reason = if (!lan.isConnected && !bt.isConnected) {
-                "未连接到 Win11 电脑（局域网与蓝牙均未连接）"
-            } else {
-                "发送通道异常，文字未能送达电脑"
+        when (val res = trySendFrame(frame)) {
+            is SendFrameResult.Sent -> {
+                val preview = text.replace('\n', ' ').take(18)
+                showFluidCloudEvent("已分享", "已分享文字到电脑（${res.channel.capsuleLabel}）：$preview")
             }
-            showFluidCloudEvent("未分享", reason, holdMs = 6500L, alert = true)
+            is SendFrameResult.CloudTooLarge -> {
+                showFluidCloudEvent("未分享", res.notice, holdMs = 6500L, alert = true)
+            }
+            SendFrameResult.NotConnected -> {
+                showFluidCloudEvent("未分享", "未连接到 Win11 电脑（所有通道均未连接）", holdMs = 6500L, alert = true)
+            }
+            else -> {
+                showFluidCloudEvent("未分享", "发送通道异常，文字未能送达电脑", holdMs = 6500L, alert = true)
+            }
         }
     }
 
@@ -332,11 +417,18 @@ class ClipSyncService : Service() {
         uploadMutex.withLock {
             val ip = lan.connectedIp
             val port = lan.connectedPort
-            val useLan = lan.isConnected && ip != null
-            val useBt = !useLan && bt.isConnected
-            if (!useLan && !useBt) {
-                showFluidCloudEvent("未分享", "未连接到 Win11 电脑（局域网与蓝牙均未连接）", holdMs = 6500L, alert = true)
-                showToast("请先启动同步并连接 Win11 电脑")
+            val directChannel = lan.connectedChannel
+            val useDirect = lan.isConnected && ip != null
+            val useBt = !useDirect && bt.isConnected
+            if (!useDirect && !useBt) {
+                if (cloud.isConnected) {
+                    val notice = cloud.limitNoticeText
+                    showFluidCloudEvent("未分享", notice, holdMs = 6500L, alert = true)
+                    showToast(notice)
+                } else {
+                    showFluidCloudEvent("未分享", "未连接到 Win11 电脑（所有通道均未连接）", holdMs = 6500L, alert = true)
+                    showToast("请先启动同步并连接 Win11 电脑")
+                }
                 return
             }
 
@@ -362,7 +454,7 @@ class ClipSyncService : Service() {
                     }
                     emitUploadProgress(meta.name, index, totalCount, initPct, viaBluetooth = useBt, force = true)
 
-                    val result = if (useLan && ip != null) {
+                    val result = if (useDirect) {
                         lan.uploadFile(
                             context = this@ClipSyncService,
                             uri = meta.uri,
@@ -428,7 +520,7 @@ class ClipSyncService : Service() {
             }
 
             if (errorMsg == null) {
-                val viaTag = if (useBt) "（蓝牙）" else ""
+                val viaTag = if (useBt) "（蓝牙）" else "（${directChannel.capsuleLabel}）"
                 val detail = if (totalCount == 1) {
                     "已分享「${items[0].name}」到电脑$viaTag，可直接 Ctrl+V"
                 } else {
@@ -436,8 +528,8 @@ class ClipSyncService : Service() {
                 }
                 showFluidCloudEvent("已分享", detail)
             } else {
-                val channel = if (useBt) "蓝牙" else "局域网"
-                showFluidCloudEvent("未分享", "文件发送失败（$channel）：$errorMsg", holdMs = 6500L, alert = true)
+                val channelName = if (useBt) "蓝牙" else directChannel.capsuleLabel
+                showFluidCloudEvent("未分享", "文件发送失败（$channelName）：$errorMsg", holdMs = 6500L, alert = true)
             }
         }
     }
@@ -473,6 +565,7 @@ class ClipSyncService : Service() {
             capsule = capsule,
             uiDetail = detail,
             notifDetail = detail,
+            channel = computeActiveChannel(),
             force = true,
             alert = alert
         )
@@ -485,33 +578,33 @@ class ClipSyncService : Service() {
     }
 
     private fun restoreSteadyStateNotification() {
-        val ip = lan.connectedIp
-        when {
-            lan.isConnected && ip != null -> {
-                publishState(
-                    capsule = "局域网",
-                    uiDetail = "剪切板支持文本及10MB以内图片（超长文本请长按粘贴），其余请走系统分享",
-                    notifDetail = "",
-                    force = true
-                )
-            }
-            bt.isConnected -> {
-                publishState(
-                    capsule = "蓝牙",
-                    uiDetail = "剪切板仅支持纯文本（超长文本请长按粘贴），图片及其他内容请走系统分享",
-                    notifDetail = "",
-                    force = true
-                )
-            }
-            else -> {
-                publishState(
-                    capsule = "待连接",
-                    uiDetail = "等待 Win11 上线...",
-                    notifDetail = "",
-                    force = true
-                )
-            }
+        val current = computeActiveChannel()
+        activeChannelFlag = current
+        val detail = when (current) {
+            TransportChannel.USB ->
+                "USB 有线直连，全功能支持文本、10MB 图片与无限大文件流式传输"
+            TransportChannel.LAN ->
+                "Wi-Fi 局域网直连，支持文本、10MB 图片与双向大文件传输"
+            TransportChannel.MESH ->
+                "虚拟组网直连（${lan.connectedIp.orEmpty()}），支持文本、10MB 图片与双向文件传输"
+            TransportChannel.CLOUD_RELAY ->
+                if (cloud.isPublicBroker) {
+                    "云端加密中转（公共节点），支持纯文本与 2MB 内图片，传文件请连同一 Wi-Fi 或 USB"
+                } else {
+                    "云端加密中转（自定义私服），支持纯文本与 10MB 内图片，传文件请连同一 Wi-Fi 或 USB"
+                }
+            TransportChannel.BLUETOOTH ->
+                "经典蓝牙离线兜底，剪切板仅支持纯文本，文件请走系统分享"
+            else ->
+                "等待 Win11 上线（自动探测 USB / Wi-Fi / 组网 / 云端 / 蓝牙）..."
         }
+        publishState(
+            capsule = current.capsuleLabel,
+            uiDetail = detail,
+            notifDetail = "",
+            channel = current,
+            force = true
+        )
     }
 
     private fun queryFileMeta(uri: Uri, index: Int): FileMeta {
@@ -562,55 +655,245 @@ class ClipSyncService : Service() {
         }
     }
 
-    private fun startDualModeLoop() {
+    /**
+     * 多通道统一优先级调度与后台抢占循环：
+     * USB > Wi-Fi > (Wi-Fi Direct 预留) > 虚拟组网 > 云端加密中转 > 经典蓝牙 SPP
+     */
+    private fun startMultiChannelLoop() {
         loopJob?.cancel()
         loopJob = scope.launch {
-            while (isActive) {
-                if (!lan.isConnected) {
-                    val target = if (manualIp.isNotBlank()) {
-                        manualIp to 45888
-                    } else {
-                        lan.discoverHostIp(3500)
+            var lastUsbProbeMs = 0L
+            var lastLanProbeMs = 0L
+            var lastMeshProbeMs = 0L
+
+            while (isActive && !isServiceDestroyed) {
+                val now = System.currentTimeMillis()
+                val current = computeActiveChannel()
+                activeChannelFlag = current
+
+                if (token.isBlank()) {
+                    delay(2000L)
+                    continue
+                }
+
+                when (current) {
+                    TransportChannel.USB -> {
+                        // 最高优先级，确保云端和蓝牙已断开
+                        if (cloud.isActiveDesired) cloud.stop()
+                        if (bt.isConnected) bt.disconnect()
+                        delay(2000L)
                     }
 
-                    if (target != null) {
-                        lan.connect(target.first, target.second, token)
-                        delay(4500)
+                    TransportChannel.LAN -> {
+                        if (cloud.isActiveDesired) cloud.stop()
+                        if (bt.isConnected) bt.disconnect()
+                        // 处于 Wi-Fi 时每 5 秒轻探一次 USB 有线直连
+                        if (!isUploading && now - lastUsbProbeMs >= USB_PROBE_INTERVAL_MS) {
+                            lastUsbProbeMs = now
+                            if (lan.probeTcpReachable(USB_HOST, DEFAULT_PORT, 800)) {
+                                lan.connectAndAwait(USB_HOST, DEFAULT_PORT, token, TransportChannel.USB, 1000L)
+                            }
+                        }
+                        delay(1500L)
                     }
 
-                    if (!lan.isConnected && btMac.isNotBlank() && !bt.isConnected) {
-                        // Wi-Fi 不可达时自动切入经典蓝牙 SPP 兜底
-                        launch { bt.connectAndListen(btMac, token) }
+                    TransportChannel.MESH -> {
+                        if (cloud.isActiveDesired) cloud.stop()
+                        if (bt.isConnected) bt.disconnect()
+                        if (!isUploading) {
+                            // 1) 每 5 秒轻探 USB
+                            if (now - lastUsbProbeMs >= USB_PROBE_INTERVAL_MS) {
+                                lastUsbProbeMs = now
+                                if (lan.probeTcpReachable(USB_HOST, DEFAULT_PORT, 800)) {
+                                    if (lan.connectAndAwait(USB_HOST, DEFAULT_PORT, token, TransportChannel.USB, 1000L)) {
+                                        continue
+                                    }
+                                }
+                            }
+                            // 2) 每 15 秒轻探局域网 Wi-Fi，回到同一 Wi-Fi 后无缝切回
+                            if (now - lastLanProbeMs >= LAN_PROBE_INTERVAL_MS) {
+                                lastLanProbeMs = now
+                                val lanTarget = probeLanTarget(udpTimeoutMs = 1800)
+                                if (lanTarget != null) {
+                                    lan.connectAndAwait(lanTarget.first, lanTarget.second, token, TransportChannel.LAN, 3000L)
+                                }
+                            }
+                        }
+                        delay(1500L)
+                    }
+
+                    TransportChannel.CLOUD_RELAY,
+                    TransportChannel.BLUETOOTH -> {
+                        if (current == TransportChannel.CLOUD_RELAY && bt.isConnected && !isUploading) {
+                            bt.disconnect()
+                        }
+                        if (!isUploading) {
+                            // 1) 每 5 秒轻探 USB
+                            if (now - lastUsbProbeMs >= USB_PROBE_INTERVAL_MS) {
+                                lastUsbProbeMs = now
+                                if (lan.probeTcpReachable(USB_HOST, DEFAULT_PORT, 800)) {
+                                    if (lan.connectAndAwait(USB_HOST, DEFAULT_PORT, token, TransportChannel.USB, 1000L)) {
+                                        continue
+                                    }
+                                }
+                            }
+                            // 2) 每 15 秒轻探局域网 Wi-Fi
+                            if (now - lastLanProbeMs >= LAN_PROBE_INTERVAL_MS) {
+                                lastLanProbeMs = now
+                                val lanTarget = probeLanTarget(udpTimeoutMs = 1800)
+                                if (lanTarget != null) {
+                                    if (lan.connectAndAwait(lanTarget.first, lanTarget.second, token, TransportChannel.LAN, 3000L)) {
+                                        continue
+                                    }
+                                }
+                            }
+                            // 3) 每 15 秒轻探虚拟组网（若已配置）
+                            if (meshIp.isNotBlank() && now - lastMeshProbeMs >= MESH_PROBE_INTERVAL_MS) {
+                                lastMeshProbeMs = now
+                                if (lan.probeTcpReachable(meshIp, DEFAULT_PORT, 1500)) {
+                                    if (lan.connectAndAwait(meshIp, DEFAULT_PORT, token, TransportChannel.MESH, 3000L)) {
+                                        continue
+                                    }
+                                }
+                            }
+                            // 若当前在蓝牙但启用了云端中转，则后台保持云端重连
+                            if (current == TransportChannel.BLUETOOTH && relayEnabled && !cloud.isActiveDesired) {
+                                cloud.start(relayUrl, token, relayPassphrase)
+                            }
+                        }
+                        delay(1500L)
+                    }
+
+                    else -> {
+                        // 当前待连接：严格按优先级 USB → LAN → (Wi-Fi Direct 预留) → MESH → 云端 → 蓝牙 依次尝试
+                        lastUsbProbeMs = now
+                        if (lan.probeTcpReachable(USB_HOST, DEFAULT_PORT, 800)) {
+                            if (lan.connectAndAwait(USB_HOST, DEFAULT_PORT, token, TransportChannel.USB, 1000L)) {
+                                continue
+                            }
+                        }
+
+                        lastLanProbeMs = System.currentTimeMillis()
+                        val lanTarget = probeLanTarget(udpTimeoutMs = 2500)
+                        if (lanTarget != null) {
+                            if (lan.connectAndAwait(lanTarget.first, lanTarget.second, token, TransportChannel.LAN, 3000L)) {
+                                continue
+                            }
+                        }
+
+                        if (meshIp.isNotBlank()) {
+                            lastMeshProbeMs = System.currentTimeMillis()
+                            if (lan.probeTcpReachable(meshIp, DEFAULT_PORT, 1500)) {
+                                if (lan.connectAndAwait(meshIp, DEFAULT_PORT, token, TransportChannel.MESH, 3000L)) {
+                                    continue
+                                }
+                            }
+                        }
+
+                        if (relayEnabled) {
+                            if (!cloud.isActiveDesired) {
+                                cloud.start(relayUrl, token, relayPassphrase)
+                            }
+                        } else if (cloud.isActiveDesired) {
+                            cloud.stop()
+                        }
+
+                        // 若云端未连上（如无外网或关闭云端），自动尝试经典蓝牙 SPP 离线兜底
+                        if (!lan.isConnected && !cloud.isConnected && btMac.isNotBlank() && !bt.isConnected) {
+                            launch { bt.connectAndListen(btMac, token) }
+                        }
+
+                        delay(3000L)
                     }
                 }
-                delay(5000)
             }
         }
     }
 
-    private fun trySendFrame(frame: ClipFrame): Boolean {
-        if (lan.isConnected && lan.send(frame)) return true
-        if (bt.isConnected && frame.type == FrameType.TEXT && bt.sendText(frame)) return true
-        return false
+    private suspend fun probeLanTarget(udpTimeoutMs: Int): Pair<String, Int>? {
+        val savedLanIp = manualIp
+        if (savedLanIp.isNotBlank() && lan.probeTcpReachable(savedLanIp, DEFAULT_PORT, 1000)) {
+            return savedLanIp to DEFAULT_PORT
+        }
+        return lan.discoverHostIp(udpTimeoutMs)
+    }
+
+    /**
+     * 单主通道发送：严格只选择当前最高优先级已连接通道发送一次，绝不向多个通道同时广播。
+     */
+    private fun trySendFrame(frame: ClipFrame): SendFrameResult {
+        return when (val channel = computeActiveChannel()) {
+            TransportChannel.USB,
+            TransportChannel.LAN,
+            TransportChannel.MESH -> {
+                if (lan.send(frame)) SendFrameResult.Sent(channel) else SendFrameResult.Failed
+            }
+            TransportChannel.CLOUD_RELAY -> {
+                if (frame.payload.size > cloud.maxPayloadBytes) {
+                    SendFrameResult.CloudTooLarge(cloud.limitNoticeText)
+                } else if (cloud.sendFrame(frame)) {
+                    SendFrameResult.Sent(channel)
+                } else {
+                    SendFrameResult.Failed
+                }
+            }
+            TransportChannel.BLUETOOTH -> {
+                if (frame.type == FrameType.IMAGE) {
+                    SendFrameResult.BtImageUnsupported
+                } else if (bt.sendText(frame)) {
+                    SendFrameResult.Sent(channel)
+                } else {
+                    SendFrameResult.Failed
+                }
+            }
+            else -> SendFrameResult.NotConnected
+        }
     }
 
     private fun handleLocalClip(frame: ClipFrame, isManual: Boolean) {
         scope.launch {
-            val sent = trySendFrame(frame)
-            if (sent) {
-                val desc = if (frame.type == FrameType.IMAGE) "已推送图片到电脑" else "已推送文字到电脑"
-                showFluidCloudEvent("已推送", desc)
-            } else {
-                val reason = when {
-                    !lan.isConnected && bt.isConnected && frame.type == FrameType.IMAGE ->
-                        "蓝牙模式暂不支持图片，连 Wi-Fi 后可点「推送剪切板」"
-                    !lan.isConnected && !bt.isConnected ->
-                        "未连接电脑，连上后可点流体云「推送剪切板」"
-                    else ->
-                        if (isManual) "推送失败，请稍后重试" else "未推送，可点流体云「推送剪切板」补发"
+            when (val res = trySendFrame(frame)) {
+                is SendFrameResult.Sent -> {
+                    val desc = if (frame.type == FrameType.IMAGE) {
+                        "已推送图片到电脑（${res.channel.capsuleLabel}）"
+                    } else {
+                        "已推送文字到电脑（${res.channel.capsuleLabel}）"
+                    }
+                    showFluidCloudEvent("已推送", desc)
                 }
-                showFluidCloudEvent("未推送", reason)
+                is SendFrameResult.CloudTooLarge -> {
+                    showFluidCloudEvent("未推送", res.notice, holdMs = 6500L, alert = true)
+                }
+                SendFrameResult.BtImageUnsupported -> {
+                    showFluidCloudEvent("未推送", "蓝牙模式暂不支持图片，连 Wi-Fi / USB 后可点「推送剪切板」")
+                }
+                SendFrameResult.NotConnected -> {
+                    showFluidCloudEvent("未推送", "未连接电脑，连上后可点流体云「推送剪切板」")
+                }
+                SendFrameResult.Failed -> {
+                    val reason = if (isManual) "推送失败，请稍后重试" else "未推送，可点流体云「推送剪切板」补发"
+                    showFluidCloudEvent("未推送", reason)
+                }
             }
+        }
+    }
+
+    private fun isDuplicateRemoteFrame(hashHex: String): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(remoteDedupLock) {
+            val iter = recentRemoteHashes.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (now - entry.value >= DEDUP_WINDOW_MS) {
+                    iter.remove()
+                }
+            }
+            val prev = recentRemoteHashes[hashHex]
+            if (prev != null && now - prev < DEDUP_WINDOW_MS) {
+                return true
+            }
+            recentRemoteHashes[hashHex] = now
+            return false
         }
     }
 
@@ -636,7 +919,11 @@ class ClipSyncService : Service() {
                 abortBtReceiveIfActive("电脑端已取消传输")
                 return
             }
-            else -> Unit
+            FrameType.TEXT,
+            FrameType.IMAGE -> {
+                if (isDuplicateRemoteFrame(frame.hashHex)) return
+            }
+            else -> return
         }
 
         scope.launch(Dispatchers.Main) {
@@ -868,7 +1155,7 @@ class ClipSyncService : Service() {
             val ip = lan.connectedIp
             val port = lan.connectedPort
             if (!lan.isConnected || ip == null) {
-                showFluidCloudEvent("未接收", "局域网未连接，无法接收文件")
+                showFluidCloudEvent("未接收", "直连通道未连接，无法接收文件")
                 return
             }
 
@@ -1009,7 +1296,7 @@ class ClipSyncService : Service() {
             "[${index + 1}/$totalCount] $fileName · $pct%"
         }
         val detail = if (viaBluetooth) {
-            "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi）· $baseDetail"
+            "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi 或 USB）· $baseDetail"
         } else {
             baseDetail
         }
@@ -1018,7 +1305,7 @@ class ClipSyncService : Service() {
 
     private fun emitProgress(capsule: String, detail: String, pct: Int, force: Boolean) {
         if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force)) {
-            _state.value = SyncUiState(true, "$pct%", detail)
+            _state.value = SyncUiState(true, "$pct%", detail, computeActiveChannel())
         }
     }
 
@@ -1026,11 +1313,18 @@ class ClipSyncService : Service() {
         capsule: String,
         uiDetail: String,
         notifDetail: String = uiDetail,
+        channel: TransportChannel = computeActiveChannel(),
         force: Boolean = false,
         alert: Boolean = false
     ) {
         if (isServiceDestroyed) return
-        _state.value = SyncUiState(true, capsule, uiDetail)
+        val modeChanged = _state.value.modeLabel != capsule ||
+            _state.value.channel != channel ||
+            !_state.value.running
+        _state.value = SyncUiState(true, capsule, uiDetail, channel)
+        if (modeChanged) {
+            ClipSyncTileService.requestUpdate(this)
+        }
         notifier.update(
             capsuleText = capsule,
             detailText = notifDetail,
@@ -1040,11 +1334,14 @@ class ClipSyncService : Service() {
         )
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         isServiceDestroyed = true
         instance = null
-        lanConnectedFlag = false
-        btConnectedFlag = false
+        activeChannelFlag = TransportChannel.NONE
         synchronized(btReceiveLock) {
             cleanupBtReceiveSessionLocked(deletePending = true)
         }
@@ -1053,11 +1350,13 @@ class ClipSyncService : Service() {
         loopJob?.cancel()
         clipboard.stop()
         lan.disconnect()
+        cloud.stop()
         bt.disconnect()
         scope.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         notifier.cancel()
-        _state.value = SyncUiState(false, "未启动", "同步服务已关闭")
+        _state.value = SyncUiState(false, "未启动", "同步服务已关闭", TransportChannel.NONE)
+        ClipSyncTileService.requestUpdate(this)
         super.onDestroy()
     }
 

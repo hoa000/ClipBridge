@@ -60,6 +60,11 @@ class ClipFrame(
             return ClipFrame(FrameType.AUTH, sha256(bytes), bytes)
         }
 
+        fun createHeartbeat(tag: String = ""): ClipFrame {
+            val bytes = if (tag.isEmpty()) ByteArray(0) else tag.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.HEARTBEAT, ByteArray(32), bytes)
+        }
+
         fun createFileStart(metaJson: String): ClipFrame {
             val bytes = metaJson.toByteArray(Charsets.UTF_8)
             return ClipFrame(FrameType.FILE_START, sha256(bytes), bytes)

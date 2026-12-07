@@ -28,7 +28,7 @@ class ShareReceiverActivity : Activity() {
                 return
             }
             if (!ClipSyncService.isAnyConnected()) {
-                val reason = "未连接到 Win11 电脑（局域网与蓝牙均未连接）"
+                val reason = "未连接到 Win11 电脑（所有通道均未连接）"
                 ClipSyncService.notifyShareFailed(reason)
                 Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
                 finish()
@@ -60,7 +60,7 @@ class ShareReceiverActivity : Activity() {
                 return
             }
             if (!ClipSyncService.isAnyConnected()) {
-                val reason = "未连接到 Win11 电脑（局域网与蓝牙均未连接）"
+                val reason = "未连接到 Win11 电脑（所有通道均未连接）"
                 ClipSyncService.notifyShareFailed(reason)
                 Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
                 finish()

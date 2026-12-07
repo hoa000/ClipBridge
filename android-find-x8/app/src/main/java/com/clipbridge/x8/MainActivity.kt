@@ -55,6 +55,8 @@ import com.clipbridge.x8.clipboard.ShizukuClipboardBridge
 import com.clipbridge.x8.service.ClipSyncService
 import com.clipbridge.x8.service.ClipboardAccessibilityService
 import com.clipbridge.x8.transport.BluetoothSppClient
+import com.clipbridge.x8.transport.CloudRelayClient
+import com.clipbridge.x8.transport.TransportChannel
 import com.clipbridge.x8.ui.theme.ColorOSTheme
 import rikka.shizuku.Shizuku
 
@@ -88,7 +90,10 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class HeroVisualState {
+    USB,
     WIFI,
+    MESH,
+    CLOUD,
     BLUETOOTH,
     IDLE
 }
@@ -104,7 +109,15 @@ private fun ClipBridgeScreen() {
 
     var token by remember { mutableStateOf(prefs.getString("token", "") ?: "") }
     var manualIp by remember { mutableStateOf(prefs.getString("manual_ip", "") ?: "") }
+    var meshIp by remember { mutableStateOf(prefs.getString("mesh_ip", "") ?: "") }
     var btMac by remember { mutableStateOf(prefs.getString("bt_mac", "") ?: "") }
+    var relayEnabled by remember { mutableStateOf(prefs.getBoolean("relay_enabled", true)) }
+    var relayUrl by remember {
+        mutableStateOf(
+            CloudRelayClient.normalizeUrl(prefs.getString("relay_url", CloudRelayClient.DEFAULT_RELAY_URL))
+        )
+    }
+    var relayPassphrase by remember { mutableStateOf(prefs.getString("relay_passphrase", "") ?: "") }
     var fluidCloud by remember { mutableStateOf(prefs.getBoolean("fluid_cloud", true)) }
     var hideRecents by remember { mutableStateOf(prefs.getBoolean("hide_recents", false)) }
 
@@ -183,26 +196,41 @@ private fun ClipBridgeScreen() {
     fun persistAndSyncService(
         newToken: String = token,
         newIp: String = manualIp,
+        newMeshIp: String = meshIp,
         newBtMac: String = btMac,
         newFluidCloud: Boolean = fluidCloud,
+        newRelayEnabled: Boolean = relayEnabled,
+        newRelayUrl: String = relayUrl,
+        newRelayPassphrase: String = relayPassphrase,
         forceStart: Boolean = false
     ) {
         val cleanToken = newToken.trim()
         val cleanIp = newIp.trim()
+        val cleanMeshIp = newMeshIp.trim()
         val cleanBt = newBtMac.trim()
+        val cleanRelayUrl = CloudRelayClient.normalizeUrl(newRelayUrl)
+        val cleanRelayPass = newRelayPassphrase.trim()
         prefs.edit()
             .putString("token", cleanToken)
             .putString("manual_ip", cleanIp)
+            .putString("mesh_ip", cleanMeshIp)
             .putString("bt_mac", cleanBt)
             .putBoolean("fluid_cloud", newFluidCloud)
+            .putBoolean("relay_enabled", newRelayEnabled)
+            .putString("relay_url", cleanRelayUrl)
+            .putString("relay_passphrase", cleanRelayPass)
             .apply()
 
         if (forceStart || syncState.running) {
             val intent = Intent(context, ClipSyncService::class.java).apply {
                 putExtra(ClipSyncService.EXTRA_TOKEN, cleanToken)
                 putExtra(ClipSyncService.EXTRA_MANUAL_IP, cleanIp)
+                putExtra(ClipSyncService.EXTRA_MESH_IP, cleanMeshIp)
                 putExtra(ClipSyncService.EXTRA_BT_MAC, cleanBt)
                 putExtra(ClipSyncService.EXTRA_FLUID_CLOUD, newFluidCloud)
+                putExtra(ClipSyncService.EXTRA_RELAY_ENABLED, newRelayEnabled)
+                putExtra(ClipSyncService.EXTRA_RELAY_URL, cleanRelayUrl)
+                putExtra(ClipSyncService.EXTRA_RELAY_PASSPHRASE, cleanRelayPass)
             }
             context.startForegroundService(intent)
         }
@@ -210,25 +238,39 @@ private fun ClipBridgeScreen() {
 
     val heroState = when {
         !syncState.running -> HeroVisualState.IDLE
-        syncState.modeLabel == "Wi-Fi" || ClipSyncService.isLanConnected() -> HeroVisualState.WIFI
-        syncState.modeLabel == "蓝牙" || ClipSyncService.isAnyConnected() -> HeroVisualState.BLUETOOTH
-        else -> HeroVisualState.IDLE
+        else -> when (syncState.channel) {
+            TransportChannel.USB -> HeroVisualState.USB
+            TransportChannel.LAN -> HeroVisualState.WIFI
+            TransportChannel.MESH -> HeroVisualState.MESH
+            TransportChannel.CLOUD_RELAY -> HeroVisualState.CLOUD
+            TransportChannel.BLUETOOTH -> HeroVisualState.BLUETOOTH
+            else -> HeroVisualState.IDLE
+        }
     }
 
     val heroTitle = when {
         !syncState.running -> "未启动"
-        heroState == HeroVisualState.WIFI -> "局域网连接"
+        heroState == HeroVisualState.USB -> "USB 有线连接"
+        heroState == HeroVisualState.WIFI -> "Wi-Fi 局域网连接"
+        heroState == HeroVisualState.MESH -> "虚拟组网连接"
+        heroState == HeroVisualState.CLOUD -> "云端加密中转"
         heroState == HeroVisualState.BLUETOOTH -> "蓝牙兜底"
         else -> "待连接"
     }
 
     val targetCardColor = when (heroState) {
+        HeroVisualState.USB -> if (isDark) Color(0xFF0E2920) else Color(0xFFE7F7EE)
         HeroVisualState.WIFI -> if (isDark) Color(0xFF102038) else Color(0xFFEAF2FF)
+        HeroVisualState.MESH -> if (isDark) Color(0xFF1A1B38) else Color(0xFFEEF0FF)
+        HeroVisualState.CLOUD -> if (isDark) Color(0xFF281E12) else Color(0xFFFFF4E6)
         HeroVisualState.BLUETOOTH -> if (isDark) Color(0xFF102528) else Color(0xFFEAF5F5)
         HeroVisualState.IDLE -> MaterialTheme.colorScheme.surface
     }
     val targetDotColor = when (heroState) {
+        HeroVisualState.USB -> if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
         HeroVisualState.WIFI -> if (isDark) Color(0xFF4D8DFF) else Color(0xFF0A59F7)
+        HeroVisualState.MESH -> if (isDark) Color(0xFF818CF8) else Color(0xFF4F46E5)
+        HeroVisualState.CLOUD -> if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
         HeroVisualState.BLUETOOTH -> if (isDark) Color(0xFF26C6DA) else Color(0xFF0097A7)
         HeroVisualState.IDLE -> if (isDark) Color(0xFF6B7280) else Color(0xFFA1A6B3)
     }
@@ -247,7 +289,8 @@ private fun ClipBridgeScreen() {
     val pairingSummary = when {
         token.isBlank() -> "未配置"
         manualIp.isNotBlank() -> manualIp
-        else -> "已配置 · 自动发现"
+        meshIp.isNotBlank() -> meshIp
+        else -> "已配置 · 多通道"
     }
 
     val (channelBadgeText, channelBadgeBg, channelBadgeFg) = when {
@@ -501,26 +544,59 @@ private fun ClipBridgeScreen() {
         }
     }
 
-    // 底部弹窗 1：电脑配对设置
+    // 底部弹窗 1：电脑配对与多通道设置（USB / Wi-Fi / 虚拟组网 / 云端中转 / 蓝牙）
     if (showPairingSheet) {
         var draftToken by remember(token) { mutableStateOf(token) }
         var draftIp by remember(manualIp) { mutableStateOf(manualIp) }
+        var draftMeshIp by remember(meshIp) { mutableStateOf(meshIp) }
         var draftBtMac by remember(btMac) { mutableStateOf(btMac) }
+        var draftRelayEnabled by remember(relayEnabled) { mutableStateOf(relayEnabled) }
+        var draftRelayUrl by remember(relayUrl) { mutableStateOf(relayUrl) }
+        var draftRelayPass by remember(relayPassphrase) { mutableStateOf(relayPassphrase) }
 
         fun saveAndClosePairing() {
-            val changed = draftToken.trim() != token.trim() ||
-                draftIp.trim() != manualIp.trim() ||
-                draftBtMac.trim() != btMac.trim()
-            token = draftToken.trim()
-            manualIp = draftIp.trim()
-            btMac = draftBtMac.trim()
+            val cleanToken = draftToken.trim()
+            val cleanIp = draftIp.trim()
+            val cleanMesh = draftMeshIp.trim()
+            val cleanBt = draftBtMac.trim()
+            val cleanRelayUrl = CloudRelayClient.normalizeUrl(draftRelayUrl)
+            val cleanRelayPass = draftRelayPass.trim()
+
+            val changed = cleanToken != token.trim() ||
+                cleanIp != manualIp.trim() ||
+                cleanMesh != meshIp.trim() ||
+                cleanBt != btMac.trim() ||
+                draftRelayEnabled != relayEnabled ||
+                cleanRelayUrl != relayUrl.trim() ||
+                cleanRelayPass != relayPassphrase.trim()
+
+            token = cleanToken
+            manualIp = cleanIp
+            meshIp = cleanMesh
+            btMac = cleanBt
+            relayEnabled = draftRelayEnabled
+            relayUrl = cleanRelayUrl
+            relayPassphrase = cleanRelayPass
+
             if (changed) {
-                persistAndSyncService(newToken = token, newIp = manualIp, newBtMac = btMac)
+                persistAndSyncService(
+                    newToken = token,
+                    newIp = manualIp,
+                    newMeshIp = meshIp,
+                    newBtMac = btMac,
+                    newRelayEnabled = relayEnabled,
+                    newRelayUrl = relayUrl,
+                    newRelayPassphrase = relayPassphrase
+                )
             } else {
                 prefs.edit()
                     .putString("token", token)
                     .putString("manual_ip", manualIp)
+                    .putString("mesh_ip", meshIp)
                     .putString("bt_mac", btMac)
+                    .putBoolean("relay_enabled", relayEnabled)
+                    .putString("relay_url", relayUrl)
+                    .putString("relay_passphrase", relayPassphrase)
                     .apply()
             }
             showPairingSheet = false
@@ -538,12 +614,13 @@ private fun ClipBridgeScreen() {
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "电脑配对",
+                    text = "电脑配对与通道设置",
                     fontSize = 19.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -570,10 +647,78 @@ private fun ClipBridgeScreen() {
                 )
 
                 OutlinedTextField(
+                    value = draftMeshIp,
+                    onValueChange = { draftMeshIp = it },
+                    label = { Text("虚拟组网 IP（Tailscale / ZeroTier）") },
+                    placeholder = { Text("如 100.88.x.x，留空不启用") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "启用云端加密中转",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "无直连时自动切入（AES-256-GCM）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = draftRelayEnabled,
+                        onCheckedChange = { draftRelayEnabled = it }
+                    )
+                }
+
+                if (draftRelayEnabled) {
+                    OutlinedTextField(
+                        value = draftRelayUrl,
+                        onValueChange = { draftRelayUrl = it },
+                        label = { Text("云端中转地址") },
+                        placeholder = { Text(CloudRelayClient.DEFAULT_RELAY_URL) },
+                        supportingText = { Text("默认免注册公共节点限 2MB 图；自定义私服支持 10MB 图") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = draftRelayPass,
+                        onValueChange = { draftRelayPass = it },
+                        label = { Text("云端加密口令（可选）") },
+                        placeholder = { Text("留空则使用配对码派生") },
+                        supportingText = { Text("建议设置自定义口令（与 Win11 端一致）提升安全性") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                OutlinedTextField(
                     value = draftBtMac,
                     onValueChange = { draftBtMac = it },
                     label = { Text("电脑蓝牙 MAC（可选）") },
-                    placeholder = { Text("Wi-Fi 断开时自动蓝牙兜底") },
+                    placeholder = { Text("纯离线时自动经典蓝牙兜底") },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()

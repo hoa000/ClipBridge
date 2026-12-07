@@ -23,6 +23,9 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly AppConfig _config;
     private readonly NotifyIcon _trayIcon;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _pairingInfoItem;
+    private readonly ToolStripMenuItem _usbStatusItem;
+    private readonly ToolStripMenuItem _relayToggleItem;
     private readonly ToolStripMenuItem _pauseItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly SyncCoordinator _coordinator;
@@ -37,12 +40,21 @@ public sealed class TrayApplicationContext : ApplicationContext
         _ipcServer = new LocalIpcServer();
 
         _statusItem = new ToolStripMenuItem("状态：待连接") { Enabled = false };
-        var ips = string.Join(", ", LanWebSocketServer.GetLocalIPv4Addresses());
-        var infoItem = new ToolStripMenuItem($"配对码：{_config.Token}", null, (_, _) =>
+        _pairingInfoItem = new ToolStripMenuItem($"配对码：{_config.Token}");
+        _pairingInfoItem.Click += (_, _) =>
         {
-            System.Windows.Forms.Clipboard.SetText(_config.Token);
-            ShowBalloon("配对码已复制", $"本机 IP：{ips}\n端口：{LanWebSocketServer.WsPort}");
-        });
+            CopyTextAndNotify(_config.Token, "配对码已复制", BuildPairingSummaryText());
+        };
+
+        _usbStatusItem = new ToolStripMenuItem(_coordinator.UsbStatusText);
+        var refreshUsbItem = new ToolStripMenuItem("刷新 USB 隧道", null, (_, _) => RefreshUsbTunnel());
+        _usbStatusItem.DropDownItems.Add(refreshUsbItem);
+
+        _relayToggleItem = new ToolStripMenuItem("云端加密中转", null, ToggleCloudRelay)
+        {
+            Checked = _config.RelayEnabled
+        };
+        var relaySettingsItem = new ToolStripMenuItem("云端中转设置...", null, OpenCloudRelaySettings);
 
         var sendFilesItem = new ToolStripMenuItem("发送文件...", null, ChooseAndSendFiles);
         var openFolderItem = new ToolStripMenuItem("打开保存目录", null, OpenSaveDirectory);
@@ -56,8 +68,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         var exitItem = new ToolStripMenuItem("退出", null, ExitApp);
 
         var menu = new ContextMenuStrip();
+        menu.Opening += (_, _) => RebuildPairingInfoDropdown();
         menu.Items.Add(_statusItem);
-        menu.Items.Add(infoItem);
+        menu.Items.Add(_pairingInfoItem);
+        menu.Items.Add(_usbStatusItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_relayToggleItem);
+        menu.Items.Add(relaySettingsItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(sendFilesItem);
         menu.Items.Add(openFolderItem);
@@ -83,6 +100,16 @@ public sealed class TrayApplicationContext : ApplicationContext
             _trayIcon.Text = $"ClipBridge - {status}"[..Math.Min(63, $"ClipBridge - {status}".Length)];
         };
 
+        _coordinator.UsbStatusChanged += usbStatus =>
+        {
+            _usbStatusItem.Text = usbStatus;
+        };
+
+        _coordinator.ChannelNotice += message =>
+        {
+            ShowBalloon("云端中转限制提示", message, ToolTipIcon.Warning);
+        };
+
         _coordinator.FilesReceived += files =>
         {
             _lastProgressToastTicks.Remove(ReceiveToastTag);
@@ -100,9 +127,201 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         EnsureExplorerContextMenu();
         EnsureToastAumidRegistration();
+        SystemEvents.SessionEnding += OnSystemSessionEnding;
         _coordinator.Start();
         _ipcServer.Start();
         ShowBalloon("ClipBridge 已启动", "右键托盘图标查看状态与设置");
+    }
+
+    private void RebuildPairingInfoDropdown()
+    {
+        try
+        {
+            _pairingInfoItem.DropDownItems.Clear();
+            _pairingInfoItem.DropDownItems.Add(new ToolStripMenuItem($"复制配对码：{_config.Token}", null, (_, _) =>
+            {
+                CopyTextAndNotify(_config.Token, "配对码已复制", BuildPairingSummaryText());
+            }));
+
+            var (lanIps, meshIps) = LanWebSocketServer.GetCategorizedIPv4Addresses();
+            if (lanIps.Count > 0)
+            {
+                _pairingInfoItem.DropDownItems.Add(new ToolStripSeparator());
+                foreach (var ip in lanIps)
+                {
+                    var captured = ip;
+                    _pairingInfoItem.DropDownItems.Add(new ToolStripMenuItem($"复制局域网 IP：{captured}", null, (_, _) =>
+                    {
+                        CopyTextAndNotify(captured, "局域网 IP 已复制", $"{captured}:{LanWebSocketServer.WsPort}");
+                    }));
+                }
+            }
+
+            if (meshIps.Count > 0)
+            {
+                _pairingInfoItem.DropDownItems.Add(new ToolStripSeparator());
+                foreach (var ip in meshIps)
+                {
+                    var captured = ip;
+                    _pairingInfoItem.DropDownItems.Add(new ToolStripMenuItem($"复制虚拟组网 IP：{captured}", null, (_, _) =>
+                    {
+                        CopyTextAndNotify(captured, "虚拟组网 IP 已复制", $"{captured}:{LanWebSocketServer.WsPort}");
+                    }));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.RebuildPairingInfoDropdown", ex);
+        }
+    }
+
+    private string BuildPairingSummaryText()
+    {
+        var (lanIps, meshIps) = LanWebSocketServer.GetCategorizedIPv4Addresses();
+        var lines = new List<string>
+        {
+            $"局域网 IP：{(lanIps.Count > 0 ? string.Join(", ", lanIps) : "未检测到")}"
+        };
+        if (meshIps.Count > 0)
+        {
+            lines.Add($"虚拟组网 IP：{string.Join(", ", meshIps)}");
+        }
+        lines.Add($"端口：{LanWebSocketServer.WsPort}");
+        return string.Join("\n", lines);
+    }
+
+    private void CopyTextAndNotify(string textToCopy, string title, string message)
+    {
+        try
+        {
+            System.Windows.Forms.Clipboard.SetText(textToCopy);
+            ShowBalloon(title, message);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.CopyTextAndNotify", ex);
+        }
+    }
+
+    private void RefreshUsbTunnel()
+    {
+        _coordinator.RefreshUsbTunnel();
+        ShowBalloon("USB 隧道", "正在重新检测设备并刷新端口映射...");
+    }
+
+    private void ToggleCloudRelay(object? sender, EventArgs e)
+    {
+        var enabled = !_config.RelayEnabled;
+        _relayToggleItem.Checked = enabled;
+        _coordinator.UpdateRelayConfig(enabled, _config.RelayUrl, _config.RelayPassphrase);
+        ShowBalloon("云端加密中转", enabled ? "已开启云端加密中转" : "已关闭云端加密中转");
+    }
+
+    private void OpenCloudRelaySettings(object? sender, EventArgs e)
+    {
+        try
+        {
+            using var dialog = new Form
+            {
+                Text = "云端加密中转设置",
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterScreen,
+                ClientSize = new Size(460, 260),
+                Font = SystemFonts.MessageBoxFont
+            };
+
+            var chkEnabled = new CheckBox
+            {
+                Text = "启用云端加密中转（无直连时自动切入）",
+                Checked = _config.RelayEnabled,
+                AutoSize = true,
+                Location = new Point(20, 18)
+            };
+
+            var lblUrl = new Label
+            {
+                Text = "中转节点地址（MQTT over WebSocket）：",
+                AutoSize = true,
+                Location = new Point(20, 52)
+            };
+            var txtUrl = new TextBox
+            {
+                Text = _config.RelayUrl,
+                Location = new Point(20, 74),
+                Width = 315
+            };
+            var btnDefaultUrl = new Button
+            {
+                Text = "恢复默认",
+                Location = new Point(345, 72),
+                Width = 95,
+                Height = 27
+            };
+            btnDefaultUrl.Click += (_, _) => txtUrl.Text = AppConfig.DefaultRelayUrl;
+
+            var lblPass = new Label
+            {
+                Text = "自定义加密口令（可选，与手机端一致）：",
+                AutoSize = true,
+                Location = new Point(20, 112)
+            };
+            var txtPass = new TextBox
+            {
+                Text = _config.RelayPassphrase,
+                Location = new Point(20, 134),
+                Width = 420
+            };
+
+            var lblHint = new Label
+            {
+                Text = "提示：建议设置自定义口令提升端到端安全性；留空则使用配对码派生。\n默认公共节点限 2MB 内图片，自定义私服支持 10MB 内图片。",
+                AutoSize = false,
+                ForeColor = SystemColors.GrayText,
+                Location = new Point(20, 166),
+                Size = new Size(420, 40)
+            };
+
+            var btnSave = new Button
+            {
+                Text = "保存",
+                DialogResult = DialogResult.OK,
+                Location = new Point(270, 216),
+                Width = 80,
+                Height = 30
+            };
+            var btnCancel = new Button
+            {
+                Text = "取消",
+                DialogResult = DialogResult.Cancel,
+                Location = new Point(360, 216),
+                Width = 80,
+                Height = 30
+            };
+
+            dialog.Controls.AddRange(new Control[]
+            {
+                chkEnabled, lblUrl, txtUrl, btnDefaultUrl,
+                lblPass, txtPass, lblHint, btnSave, btnCancel
+            });
+            dialog.AcceptButton = btnSave;
+            dialog.CancelButton = btnCancel;
+
+            if (dialog.ShowDialog() == DialogResult.OK)
+            {
+                var newUrl = string.IsNullOrWhiteSpace(txtUrl.Text) ? AppConfig.DefaultRelayUrl : txtUrl.Text.Trim();
+                var newPass = txtPass.Text.Trim();
+                _relayToggleItem.Checked = chkEnabled.Checked;
+                _coordinator.UpdateRelayConfig(chkEnabled.Checked, newUrl, newPass);
+                ShowBalloon("云端设置已保存", chkEnabled.Checked ? $"节点：{newUrl}" : "已关闭云端加密中转");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.OpenCloudRelaySettings", ex);
+        }
     }
 
     private void ChooseAndSendFiles(object? sender, EventArgs e)
@@ -125,7 +344,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         if (!_coordinator.IsAnyConnected)
         {
-            ShowBalloon("分享失败", "未连接到 OPPO Find X8（局域网与蓝牙均未连接）", ToolTipIcon.Warning);
+            ShowBalloon("分享失败", "未连接到 OPPO Find X8（所有通道均未连接）", ToolTipIcon.Warning);
             return;
         }
 
@@ -287,9 +506,10 @@ public sealed class TrayApplicationContext : ApplicationContext
                     return;
                 }
                 _lastProgressToastTicks[tag] = now;
+                var channelLabel = _coordinator.CurrentDirectChannelLabel;
                 var status = info.ViaBluetooth
-                    ? "蓝牙传输中（大文件建议连同一 Wi-Fi）"
-                    : (info.Direction == TransferDirection.Send ? "局域网发送中..." : "局域网接收中...");
+                    ? "蓝牙传输中（大文件建议连同一 Wi-Fi 或 USB）"
+                    : (info.Direction == TransferDirection.Send ? $"{channelLabel}发送中..." : $"{channelLabel}接收中...");
                 var (valStr, displayStr, pct) = FormatProgressValues(info);
                 UpdateTrayTransferTooltip(info.Direction, pct);
                 TryUpdateProgressToast(tag, fileLabel, valStr, displayStr, status);
@@ -512,12 +732,26 @@ public sealed class TrayApplicationContext : ApplicationContext
         return SystemIcons.Application;
     }
 
+    private int _exiting;
+
+    private void OnSystemSessionEnding(object sender, SessionEndingEventArgs e)
+    {
+        // 系统关机/注销/重启时立即向云端发送加密离线通知（bye），让手机端秒级切回待连接
+        ShutdownResources();
+    }
+
+    private void ShutdownResources()
+    {
+        if (Interlocked.Exchange(ref _exiting, 1) != 0) return;
+        try { SystemEvents.SessionEnding -= OnSystemSessionEnding; } catch { }
+        try { _ipcServer.Dispose(); } catch { }
+        try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
+        try { _coordinator.Dispose(); } catch { }
+    }
+
     private void ExitApp(object? sender, EventArgs e)
     {
-        _ipcServer.Dispose();
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
-        _coordinator.Dispose();
+        ShutdownResources();
         Application.Exit();
     }
 }

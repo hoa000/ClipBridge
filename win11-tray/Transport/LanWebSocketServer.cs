@@ -35,7 +35,8 @@ public sealed class LanWebSocketServer : IDisposable
     private ClientSession? _activeSession;
 
     public bool IsConnected => _activeSession?.IsOpen == true;
-    public event Action<bool>? ConnectionStateChanged;
+    public ChannelKind ActiveChannel => _activeSession is { IsOpen: true } s ? s.Channel : ChannelKind.None;
+    public event Action<ChannelKind>? ConnectionStateChanged;
     public event Action<ClipFrame>? FrameReceived;
     public event Action<IReadOnlyList<string>>? FilesReceived;
     public event Action<TransferProgressInfo>? TransferProgress;
@@ -171,7 +172,9 @@ public sealed class LanWebSocketServer : IDisposable
                 return;
             }
 
-            session = new ClientSession(tcpClient, stream);
+            var remoteIp = (tcpClient.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            var channel = ClassifyRemoteAddress(remoteIp);
+            session = new ClientSession(tcpClient, stream, channel);
             var authed = false;
             using var messageBuffer = new MemoryStream();
             var messageOpcode = -1;
@@ -252,7 +255,7 @@ public sealed class LanWebSocketServer : IDisposable
                         {
                             previous.Dispose();
                         }
-                        ConnectionStateChanged?.Invoke(true);
+                        ConnectionStateChanged?.Invoke(session.Channel);
                     }
                     else
                     {
@@ -284,7 +287,7 @@ public sealed class LanWebSocketServer : IDisposable
         {
             if (session != null && Interlocked.CompareExchange(ref _activeSession, null, session) == session)
             {
-                ConnectionStateChanged?.Invoke(false);
+                ConnectionStateChanged?.Invoke(ChannelKind.None);
             }
             session?.Dispose();
         }
@@ -1180,9 +1183,10 @@ public sealed class LanWebSocketServer : IDisposable
         }
     }
 
-    public static List<string> GetLocalIPv4Addresses()
+    public static (List<string> LanIps, List<string> MeshIps) GetCategorizedIPv4Addresses()
     {
-        var list = new List<string>();
+        var lanIps = new List<string>();
+        var meshIps = new List<string>();
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -1193,12 +1197,23 @@ public sealed class LanWebSocketServer : IDisposable
                     continue;
                 }
 
+                var isVirtualNic = IsMeshInterface(ni);
                 foreach (var ua in ni.GetIPProperties().UnicastAddresses)
                 {
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                        !IPAddress.IsLoopback(ua.Address))
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork ||
+                        IPAddress.IsLoopback(ua.Address))
                     {
-                        list.Add(ua.Address.ToString());
+                        continue;
+                    }
+
+                    var ipStr = ua.Address.ToString();
+                    if (IsCgnatRange(ua.Address) || isVirtualNic)
+                    {
+                        meshIps.Add(ipStr);
+                    }
+                    else
+                    {
+                        lanIps.Add(ipStr);
                     }
                 }
             }
@@ -1208,7 +1223,7 @@ public sealed class LanWebSocketServer : IDisposable
             // 回退到 DNS 主机解析
         }
 
-        if (list.Count == 0)
+        if (lanIps.Count == 0 && meshIps.Count == 0)
         {
             try
             {
@@ -1216,7 +1231,8 @@ public sealed class LanWebSocketServer : IDisposable
                 {
                     if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
                     {
-                        list.Add(ip.ToString());
+                        if (IsCgnatRange(ip)) meshIps.Add(ip.ToString());
+                        else lanIps.Add(ip.ToString());
                     }
                 }
             }
@@ -1226,7 +1242,96 @@ public sealed class LanWebSocketServer : IDisposable
             }
         }
 
-        return list.Distinct().ToList();
+        return (lanIps.Distinct().ToList(), meshIps.Distinct().ToList());
+    }
+
+    public static List<string> GetLocalIPv4Addresses()
+    {
+        var (lanIps, meshIps) = GetCategorizedIPv4Addresses();
+        return lanIps.Concat(meshIps).Distinct().ToList();
+    }
+
+    private static ChannelKind ClassifyRemoteAddress(IPAddress? remoteIp)
+    {
+        if (remoteIp == null) return ChannelKind.Lan;
+        if (remoteIp.IsIPv4MappedToIPv6)
+        {
+            remoteIp = remoteIp.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(remoteIp))
+        {
+            return ChannelKind.Usb;
+        }
+
+        if (IsCgnatRange(remoteIp) || IsInVirtualInterfaceSubnet(remoteIp))
+        {
+            return ChannelKind.Mesh;
+        }
+
+        return ChannelKind.Lan;
+    }
+
+    private static bool IsCgnatRange(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+        var b = ip.GetAddressBytes();
+        // 100.64.0.0/10（Tailscale 等标准虚拟组网网段）
+        return b[0] == 100 && (b[1] & 0xC0) == 64;
+    }
+
+    private static bool IsMeshInterface(NetworkInterface ni)
+    {
+        if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
+        var text = $"{ni.Name} {ni.Description}".ToLowerInvariant();
+        return text.Contains("tailscale") ||
+               text.Contains("zerotier") ||
+               text.Contains("wireguard") ||
+               text.Contains("wintun") ||
+               text.Contains("easytier") ||
+               text.Contains("nebula") ||
+               text.Contains("openvpn");
+    }
+
+    private static bool IsInVirtualInterfaceSubnet(IPAddress remoteIp)
+    {
+        if (remoteIp.AddressFamily != AddressFamily.InterNetwork) return false;
+        var remoteBytes = remoteIp.GetAddressBytes();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up || !IsMeshInterface(ni))
+                {
+                    continue;
+                }
+
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var localBytes = ua.Address.GetAddressBytes();
+                    var maskBytes = ua.IPv4Mask?.GetAddressBytes();
+                    if (maskBytes == null || maskBytes.Length != 4) continue;
+
+                    bool sameSubnet = true;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if ((localBytes[i] & maskBytes[i]) != (remoteBytes[i] & maskBytes[i]))
+                        {
+                            sameSubnet = false;
+                            break;
+                        }
+                    }
+                    if (sameSubnet) return true;
+                }
+            }
+        }
+        catch
+        {
+            // 忽略网卡枚举异常
+        }
+        return false;
     }
 
     private static List<IPEndPoint> GetBroadcastEndpoints()
@@ -1312,10 +1417,11 @@ public sealed class LanWebSocketServer : IDisposable
         public List<(int Index, string Path)> Items { get; } = new();
     }
 
-    private sealed class ClientSession(TcpClient client, NetworkStream stream) : IDisposable
+    private sealed class ClientSession(TcpClient client, NetworkStream stream, ChannelKind channel) : IDisposable
     {
         private int _disposed;
         public NetworkStream Stream { get; } = stream;
+        public ChannelKind Channel { get; } = channel;
         public bool IsOpen => Volatile.Read(ref _disposed) == 0 && client.Connected;
 
         public void Dispose()

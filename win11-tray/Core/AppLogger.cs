@@ -17,6 +17,17 @@ public static class AppLogger
 
     public static void LogError(string context, Exception? ex)
     {
+        var body = ex == null ? "Unknown error" : ex.ToString();
+        WriteLine("ERROR", context, body);
+    }
+
+    public static void LogInfo(string context, string message)
+    {
+        WriteLine("INFO", context, message);
+    }
+
+    private static void WriteLine(string level, string context, string body)
+    {
         try
         {
             var path = LogFilePath;
@@ -26,9 +37,7 @@ public static class AppLogger
                 Directory.CreateDirectory(dir);
             }
 
-            var message = ex == null
-                ? $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{context}] Unknown error{Environment.NewLine}"
-                : $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{context}] {ex}{Environment.NewLine}";
+            var message = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{level}] [{context}] {body}{Environment.NewLine}";
 
             lock (FileLock)
             {

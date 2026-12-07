@@ -44,9 +44,10 @@ public sealed record ClipFrame(FrameType Type, byte[] Sha256, byte[] Payload)
         return new ClipFrame(FrameType.Auth, SHA256.HashData(bytes), bytes);
     }
 
-    public static ClipFrame CreateHeartbeat()
+    public static ClipFrame CreateHeartbeat(string tag = "")
     {
-        return new ClipFrame(FrameType.Heartbeat, new byte[32], Array.Empty<byte>());
+        var bytes = string.IsNullOrEmpty(tag) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(tag);
+        return new ClipFrame(FrameType.Heartbeat, new byte[32], bytes);
     }
 
     public static ClipFrame CreateFileOffer(string offerJson)

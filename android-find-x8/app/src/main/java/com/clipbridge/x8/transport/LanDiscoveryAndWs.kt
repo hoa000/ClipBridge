@@ -3,8 +3,10 @@ package com.clipbridge.x8.transport
 import android.content.Context
 import android.net.Uri
 import com.clipbridge.x8.protocol.ClipFrame
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,16 +23,23 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class LanDiscoveryAndWs(
-    private val onStateChanged: (Boolean, String?) -> Unit,
+    private val onStateChanged: (Boolean, String?, TransportChannel) -> Unit,
     private val onFrameReceived: (ClipFrame) -> Unit
 ) {
+    private val usbClient = OkHttpClient.Builder()
+        .pingInterval(15, TimeUnit.SECONDS)
+        .connectTimeout(800, TimeUnit.MILLISECONDS)
+        .build()
+
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
-        .connectTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
         .build()
 
     // 专用于大文件流式上传/下载，不限制传输时长避免大视频超时
@@ -58,7 +67,29 @@ class LanDiscoveryAndWs(
     var connectedPort: Int = 45888
         private set
 
-    suspend fun discoverHostIp(timeoutMs: Int = 4000): Pair<String, Int>? = withContext(Dispatchers.IO) {
+    @Volatile
+    var connectedChannel: TransportChannel = TransportChannel.NONE
+        private set
+
+    /**
+     * 轻量 TCP 端口探测（不打断现有长连接，用于后台低频探测 USB / 局域网 / 虚拟组网）。
+     */
+    suspend fun probeTcpReachable(ip: String, port: Int = 45888, timeoutMs: Int = 800): Boolean =
+        withContext(Dispatchers.IO) {
+            if (ip.isBlank()) return@withContext false
+            var socket: Socket? = null
+            try {
+                socket = Socket()
+                socket.connect(InetSocketAddress(ip, port), timeoutMs)
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+            }
+        }
+
+    suspend fun discoverHostIp(timeoutMs: Int = 3000): Pair<String, Int>? = withContext(Dispatchers.IO) {
         var socket: DatagramSocket? = null
         try {
             socket = DatagramSocket(45889).apply {
@@ -83,37 +114,75 @@ class LanDiscoveryAndWs(
         }
     }
 
-    fun connect(ip: String, port: Int, token: String) {
+    /**
+     * 建立直连 WebSocket（支持 USB / LAN / MESH 三种模式）并等待握手结果。
+     */
+    suspend fun connectAndAwait(
+        ip: String,
+        port: Int,
+        token: String,
+        channel: TransportChannel,
+        timeoutMs: Long = if (channel == TransportChannel.USB) 1000L else 3500L
+    ): Boolean {
         disconnect()
+        val deferred = CompletableDeferred<Boolean>()
+        val targetClient = if (channel == TransportChannel.USB) usbClient else client
         val req = Request.Builder().url("ws://$ip:$port/clip/").build()
-        webSocket = client.newWebSocket(req, object : WebSocketListener() {
+
+        val ws = targetClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (this@LanDiscoveryAndWs.webSocket !== webSocket) {
+                    webSocket.close(1000, "stale")
+                    deferred.complete(false)
+                    return
+                }
                 webSocket.send(ClipFrame.createAuth(token).serialize().toByteString())
                 connectedIp = ip
                 connectedPort = port
+                connectedChannel = channel
                 isConnected = true
-                onStateChanged(true, ip)
+                deferred.complete(true)
+                onStateChanged(true, ip, channel)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (this@LanDiscoveryAndWs.webSocket !== webSocket) return
                 val frame = ClipFrame.deserialize(bytes.toByteArray()) ?: return
                 onFrameReceived(frame)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                deferred.complete(false)
                 if (this@LanDiscoveryAndWs.webSocket !== webSocket) return
+                val wasConnected = isConnected
                 isConnected = false
                 connectedIp = null
-                onStateChanged(false, null)
+                connectedChannel = TransportChannel.NONE
+                if (wasConnected) {
+                    onStateChanged(false, null, TransportChannel.NONE)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                deferred.complete(false)
                 if (this@LanDiscoveryAndWs.webSocket !== webSocket) return
+                val wasConnected = isConnected
                 isConnected = false
                 connectedIp = null
-                onStateChanged(false, null)
+                connectedChannel = TransportChannel.NONE
+                if (wasConnected) {
+                    onStateChanged(false, null, TransportChannel.NONE)
+                }
             }
         })
+        webSocket = ws
+
+        val ok = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+        if (!ok && webSocket === ws && !isConnected) {
+            webSocket = null
+            ws.cancel()
+        }
+        return ok
     }
 
     fun send(frame: ClipFrame): Boolean {
@@ -242,6 +311,7 @@ class LanDiscoveryAndWs(
     fun disconnect() {
         isConnected = false
         connectedIp = null
+        connectedChannel = TransportChannel.NONE
         val ws = webSocket
         webSocket = null
         ws?.close(1000, "disconnect")
