@@ -5,7 +5,7 @@ package com.clipbridge.x8.transport
  */
 enum class TransportChannel(val priority: Int, val capsuleLabel: String) {
     USB(1, "USB"),
-    LAN(2, "Wi-Fi"),
+    LAN(2, "局域网"),
     WIFI_DIRECT(3, "直连"), // 预留占位，第二批实现
     MESH(4, "组网"),
     CLOUD_RELAY(5, "云端"),

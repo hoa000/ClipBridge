@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
 import com.clipbridge.x8.protocol.ClipFrame
@@ -123,13 +124,14 @@ class AndroidClipboardManager(
         return ClipReadResult.FrameReady(frame)
     }
 
-    fun applyRemoteFrame(frame: ClipFrame) {
+    fun applyRemoteFrame(frame: ClipFrame): Boolean {
         synchronized(lock) {
             lastRemoteHash = frame.hashHex
             lastRemoteTs = System.currentTimeMillis()
         }
 
         var written = false
+        var expectedImageUri: Uri? = null
         when (frame.type) {
             FrameType.TEXT -> {
                 val text = frame.payload.toString(Charsets.UTF_8)
@@ -154,30 +156,63 @@ class AndroidClipboardManager(
                     "${context.packageName}.fileprovider",
                     file
                 )
+                expectedImageUri = uri
                 val clip = ClipData.newUri(context.contentResolver, "ClipBridgeImage", uri)
-                try {
-                    cm.setPrimaryClip(clip)
-                    written = true
-                } catch (_: Exception) {
+                if (ShizukuClipboardBridge.isAuthorized()) {
+                    try {
+                        context.grantUriPermission(
+                            "com.android.shell",
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (_: Exception) {
+                    }
                     written = ShizukuClipboardBridge.writePrimaryClip(clip)
                 }
-            }
-            else -> Unit
-        }
-
-        if (written) {
-            val verified = if (ShizukuClipboardBridge.isAuthorized() && frame.type == FrameType.TEXT) {
-                val readBack = ShizukuClipboardBridge.readPrimaryClip()
-                val actualText = readBack?.let { extractFullText(it) }
-                actualText != null && ClipFrame.createText(actualText).hashHex == frame.hashHex
-            } else {
-                true
-            }
-            if (verified) {
-                synchronized(lock) {
-                    lastLocalHash = frame.hashHex
+                if (!written) {
+                    try {
+                        cm.setPrimaryClip(clip)
+                        written = true
+                    } catch (_: Exception) {
+                    }
                 }
             }
+            else -> return false
+        }
+
+        if (!written) return false
+
+        val verified = verifyClipboardMatches(frame, expectedImageUri)
+        if (verified) {
+            synchronized(lock) {
+                lastLocalHash = frame.hashHex
+            }
+        }
+        return verified
+    }
+
+    private fun verifyClipboardMatches(frame: ClipFrame, expectedImageUri: Uri?): Boolean {
+        if (!ShizukuClipboardBridge.isAuthorized()) return true
+        val readBack = ShizukuClipboardBridge.readPrimaryClip() ?: return false
+        if (readBack.itemCount == 0) return false
+        return when (frame.type) {
+            FrameType.TEXT -> {
+                val actualText = extractFullText(readBack)
+                actualText.isNotEmpty() && ClipFrame.createText(actualText).hashHex == frame.hashHex
+            }
+            FrameType.IMAGE -> {
+                val item0 = readBack.getItemAt(0) ?: return false
+                val actualUri = item0.uri ?: return false
+                if (expectedImageUri != null && actualUri == expectedImageUri) {
+                    true
+                } else if (isImageClip(readBack.description, actualUri)) {
+                    val bytes = readImageBytes(actualUri) ?: return false
+                    ClipFrame.createImage(bytes).hashHex == frame.hashHex
+                } else {
+                    false
+                }
+            }
+            else -> false
         }
     }
 

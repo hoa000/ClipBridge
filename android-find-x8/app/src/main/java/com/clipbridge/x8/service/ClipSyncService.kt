@@ -927,9 +927,18 @@ class ClipSyncService : Service() {
         }
 
         scope.launch(Dispatchers.Main) {
-            clipboard.applyRemoteFrame(frame)
-            val desc = if (frame.type == FrameType.IMAGE) "已从电脑接收图片" else "已从电脑接收文字"
-            showFluidCloudEvent("已接收", desc)
+            val applied = clipboard.applyRemoteFrame(frame)
+            if (applied) {
+                val desc = if (frame.type == FrameType.IMAGE) "已从电脑接收图片" else "已从电脑接收文字"
+                showFluidCloudEvent("已接收", desc)
+            } else {
+                val desc = if (frame.type == FrameType.IMAGE) {
+                    "后台写入图片剪切板被系统拦截，请授权 Shizuku 或切回前台"
+                } else {
+                    "后台写入文字剪切板被系统拦截，请授权 Shizuku 或切回前台"
+                }
+                showFluidCloudEvent("未接收", desc, holdMs = 5000L, alert = true)
+            }
         }
     }
 
