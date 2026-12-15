@@ -100,7 +100,8 @@ public sealed class CloudRelayClient : IDisposable
     private const int KeepAliveSeconds = 45;
     private const int BrokerPingIntervalSeconds = 30;
     private const int BrokerPongTimeoutSeconds = 15;
-    private const int PeerHeartbeatIntervalSeconds = 20; // 每 20 秒发送一次加密心跳
+    private const int PeerDiscoveryHeartbeatIntervalSeconds = 3; // 未发现对端时每 3 秒快速探测
+    private const int PeerHeartbeatIntervalSeconds = 20; // 已在线后每 20 秒发送一次加密心跳
     private const int PeerOfflineTimeoutSeconds = 50;    // 50 秒无对端加密响应判定离线
     private const string HeartbeatPing = "ping";
     private const string HeartbeatPong = "pong";
@@ -393,7 +394,7 @@ public sealed class CloudRelayClient : IDisposable
                 {
                     while (!sessionCts.Token.IsCancellationRequested)
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(5), sessionCts.Token);
+                        await Task.Delay(TimeSpan.FromSeconds(2), sessionCts.Token);
                         if (!_isBrokerConnected) continue;
 
                         var now = Environment.TickCount64;
@@ -424,9 +425,10 @@ public sealed class CloudRelayClient : IDisposable
                             SetPeerOnlineState(ws, online: false);
                         }
 
-                        // 3. 每 20 秒发送一次加密心跳 ping
+                        // 3. 未连上对端时每 3 秒快速探测，连上后每 20 秒发送一次加密心跳 ping
                         var lastPeerPing = Volatile.Read(ref _lastPeerPingSentTick);
-                        if (now - lastPeerPing >= PeerHeartbeatIntervalSeconds * 1000L)
+                        var hbIntervalMs = (_isConnected ? PeerHeartbeatIntervalSeconds : PeerDiscoveryHeartbeatIntervalSeconds) * 1000L;
+                        if (now - lastPeerPing >= hbIntervalMs)
                         {
                             Volatile.Write(ref _lastPeerPingSentTick, now);
                             var hbPacket = BuildEncryptedFramePacket(ClipFrame.CreateHeartbeat(HeartbeatPing), pubTopic, key);
@@ -656,6 +658,10 @@ public sealed class CloudRelayClient : IDisposable
             }
             streamBuf.SetLength(leftover);
             streamBuf.Position = leftover;
+            if (leftover == 0 && streamBuf.Capacity > 64 * 1024)
+            {
+                streamBuf.Capacity = 4096;
+            }
         }
     }
 

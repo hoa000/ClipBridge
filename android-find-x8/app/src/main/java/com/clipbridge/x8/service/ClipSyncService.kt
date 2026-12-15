@@ -63,6 +63,7 @@ class ClipSyncService : Service() {
         private const val USB_PROBE_INTERVAL_MS = 5_000L
         private const val LAN_PROBE_INTERVAL_MS = 15_000L
         private const val MESH_PROBE_INTERVAL_MS = 15_000L
+        private const val CLOUD_BEFORE_BT_GRACE_MS = 5_000L
         private const val DEDUP_WINDOW_MS = 5_000L
 
         private val _state = MutableStateFlow(SyncUiState())
@@ -273,7 +274,7 @@ class ClipSyncService : Service() {
         if (!hasStartedForeground) {
             val initNotification = notifier.buildNotification(
                 capsuleText = "待连接",
-                detailText = "",
+                detailText = "正在自动探测连接通道",
                 enableFluidCloud = fluidCloudEnabled
             )
             try {
@@ -598,10 +599,18 @@ class ClipSyncService : Service() {
             else ->
                 "等待 Win11 上线（自动探测 USB / Wi-Fi / 组网 / 云端 / 蓝牙）..."
         }
+        val notifDetail = when (current) {
+            TransportChannel.USB -> "USB 直连 · 支持文本/图片/文件"
+            TransportChannel.LAN -> "Wi-Fi 局域网 · 支持文本/图片/文件"
+            TransportChannel.MESH -> "虚拟组网直连 · 支持文本/图片/文件"
+            TransportChannel.CLOUD_RELAY -> "云端加密中转 · 支持文本与图片"
+            TransportChannel.BLUETOOTH -> "经典蓝牙兜底 · 仅支持纯文本"
+            else -> "正在自动探测连接通道"
+        }
         publishState(
             capsule = current.capsuleLabel,
             uiDetail = detail,
-            notifDetail = "",
+            notifDetail = notifDetail,
             channel = current,
             force = true
         )
@@ -665,6 +674,7 @@ class ClipSyncService : Service() {
             var lastUsbProbeMs = 0L
             var lastLanProbeMs = 0L
             var lastMeshProbeMs = 0L
+            var cloudGraceStartMs = 0L
 
             while (isActive && !isServiceDestroyed) {
                 val now = System.currentTimeMillis()
@@ -672,12 +682,14 @@ class ClipSyncService : Service() {
                 activeChannelFlag = current
 
                 if (token.isBlank()) {
+                    cloudGraceStartMs = 0L
                     delay(2000L)
                     continue
                 }
 
                 when (current) {
                     TransportChannel.USB -> {
+                        cloudGraceStartMs = 0L
                         // 最高优先级，确保云端和蓝牙已断开
                         if (cloud.isActiveDesired) cloud.stop()
                         if (bt.isConnected) bt.disconnect()
@@ -685,6 +697,7 @@ class ClipSyncService : Service() {
                     }
 
                     TransportChannel.LAN -> {
+                        cloudGraceStartMs = 0L
                         if (cloud.isActiveDesired) cloud.stop()
                         if (bt.isConnected) bt.disconnect()
                         // 处于 Wi-Fi 时每 5 秒轻探一次 USB 有线直连
@@ -698,6 +711,7 @@ class ClipSyncService : Service() {
                     }
 
                     TransportChannel.MESH -> {
+                        cloudGraceStartMs = 0L
                         if (cloud.isActiveDesired) cloud.stop()
                         if (bt.isConnected) bt.disconnect()
                         if (!isUploading) {
@@ -724,6 +738,7 @@ class ClipSyncService : Service() {
 
                     TransportChannel.CLOUD_RELAY,
                     TransportChannel.BLUETOOTH -> {
+                        cloudGraceStartMs = 0L
                         if (current == TransportChannel.CLOUD_RELAY && bt.isConnected && !isUploading) {
                             bt.disconnect()
                         }
@@ -793,17 +808,30 @@ class ClipSyncService : Service() {
                         if (relayEnabled) {
                             if (!cloud.isActiveDesired) {
                                 cloud.start(relayUrl, token, relayPassphrase)
+                                cloudGraceStartMs = System.currentTimeMillis()
+                            } else if (cloudGraceStartMs == 0L) {
+                                cloudGraceStartMs = System.currentTimeMillis()
                             }
-                        } else if (cloud.isActiveDesired) {
-                            cloud.stop()
+                        } else {
+                            cloudGraceStartMs = 0L
+                            if (cloud.isActiveDesired) {
+                                cloud.stop()
+                            }
                         }
 
+                        // 若启用了云端中转，预留短暂握手窗口后再启动蓝牙兜底，避免蓝牙抢跑
+                        val waitingForCloudGrace = relayEnabled &&
+                            cloud.isActiveDesired &&
+                            !cloud.isConnected &&
+                            cloudGraceStartMs > 0L &&
+                            (System.currentTimeMillis() - cloudGraceStartMs) < CLOUD_BEFORE_BT_GRACE_MS
+
                         // 若云端未连上（如无外网或关闭云端），自动尝试经典蓝牙 SPP 离线兜底
-                        if (!lan.isConnected && !cloud.isConnected && btMac.isNotBlank() && !bt.isConnected) {
+                        if (!waitingForCloudGrace && !lan.isConnected && !cloud.isConnected && btMac.isNotBlank() && !bt.isConnected) {
                             launch { bt.connectAndListen(btMac, token) }
                         }
 
-                        delay(3000L)
+                        delay(if (waitingForCloudGrace) 1000L else 3000L)
                     }
                 }
             }

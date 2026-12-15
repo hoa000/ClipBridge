@@ -32,18 +32,22 @@ class LanDiscoveryAndWs(
     private val onStateChanged: (Boolean, String?, TransportChannel) -> Unit,
     private val onFrameReceived: (ClipFrame) -> Unit
 ) {
-    private val usbClient = OkHttpClient.Builder()
+    companion object {
+        internal val sharedHttpClient: OkHttpClient = OkHttpClient()
+    }
+
+    private val usbClient = sharedHttpClient.newBuilder()
         .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(800, TimeUnit.MILLISECONDS)
         .build()
 
-    private val client = OkHttpClient.Builder()
+    private val client = sharedHttpClient.newBuilder()
         .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(3, TimeUnit.SECONDS)
         .build()
 
     // 专用于大文件流式上传/下载，不限制传输时长避免大视频超时
-    private val uploadClient = OkHttpClient.Builder()
+    private val uploadClient = sharedHttpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(0, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)

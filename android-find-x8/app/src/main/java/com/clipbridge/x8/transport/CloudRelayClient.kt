@@ -9,7 +9,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -112,7 +111,8 @@ class CloudRelayClient(
         private const val KEEP_ALIVE_SECONDS = 45
         private const val BROKER_PING_INTERVAL_MS = 30_000L
         private const val BROKER_PONG_TIMEOUT_MS = 15_000L
-        private const val PEER_HEARTBEAT_INTERVAL_MS = 20_000L // 每 20 秒发一次加密心跳
+        private const val PEER_DISCOVERY_HEARTBEAT_INTERVAL_MS = 3_000L // 未发现对端时每 3 秒快速探测
+        private const val PEER_HEARTBEAT_INTERVAL_MS = 20_000L // 已在线后每 20 秒发一次加密心跳
         private const val PEER_OFFLINE_TIMEOUT_MS = 50_000L    // 50 秒无对端加密响应判定离线
         private const val HEARTBEAT_PING = "ping"
         private const val HEARTBEAT_PONG = "pong"
@@ -135,7 +135,7 @@ class CloudRelayClient(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder()
+    private val client = LanDiscoveryAndWs.sharedHttpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
@@ -161,7 +161,7 @@ class CloudRelayClient(
     private var pendingPingMs = 0L
     private var lastPeerSeenMs = 0L
     private var lastPeerPingSentMs = 0L
-    private val streamBuffer = ByteArrayOutputStream()
+    private var streamBuffer = ByteArrayOutputStream(4096)
 
     @Volatile
     var isBrokerConnected: Boolean = false
@@ -241,7 +241,7 @@ class CloudRelayClient(
             lastPeerPingSentMs = 0L
             pubTopic = publishTopic
             key = aesKey
-            streamBuffer.reset()
+            streamBuffer = ByteArrayOutputStream(4096)
         }
 
         try {
@@ -310,7 +310,7 @@ class CloudRelayClient(
             isConnected = false
             lastPeerSeenMs = 0L
             lastPeerPingSentMs = 0L
-            streamBuffer.reset()
+            streamBuffer = ByteArrayOutputStream(4096)
             pendingPingMs = 0L
             lastActivityMs = System.currentTimeMillis()
             url = relayUrl
@@ -425,7 +425,7 @@ class CloudRelayClient(
             activeWs = null
             pingJob?.cancel()
             pingJob = null
-            streamBuffer.reset()
+            streamBuffer = ByteArrayOutputStream(4096)
             isBrokerConnected = false
             lastPeerSeenMs = 0L
             lastPeerPingSentMs = 0L
@@ -447,7 +447,7 @@ class CloudRelayClient(
             pingJob?.cancel()
             pingJob = scope.launch {
                 while (isActive) {
-                    delay(5_000L)
+                    delay(2_000L)
                     var shouldBrokerPing = false
                     var shouldPeerPing = false
                     var brokerTimedOut = false
@@ -471,7 +471,12 @@ class CloudRelayClient(
                             peerTimedOutNow = true
                         }
 
-                        if (now - lastPeerPingSentMs >= PEER_HEARTBEAT_INTERVAL_MS) {
+                        val hbInterval = if (isConnected) {
+                            PEER_HEARTBEAT_INTERVAL_MS
+                        } else {
+                            PEER_DISCOVERY_HEARTBEAT_INTERVAL_MS
+                        }
+                        if (now - lastPeerPingSentMs >= hbInterval) {
                             lastPeerPingSentMs = now
                             shouldPeerPing = true
                         }
@@ -623,9 +628,14 @@ class CloudRelayClient(
         }
 
         if (offset > 0) {
-            streamBuffer.reset()
             if (offset < totalLen) {
+                streamBuffer.reset()
                 streamBuffer.write(raw, offset, totalLen - offset)
+            } else if (totalLen > 64 * 1024) {
+                // 排空大报文后主动收缩底层数组，避免大图缓存常驻内存
+                streamBuffer = ByteArrayOutputStream(4096)
+            } else {
+                streamBuffer.reset()
             }
         }
         return Pair(brokerReadyNow, false)
