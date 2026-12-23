@@ -14,7 +14,10 @@ enum class FrameType(val code: Byte) {
     FILE_START(0x06),
     FILE_CHUNK(0x07),
     FILE_END(0x08),
-    FILE_ABORT(0x09);
+    FILE_ABORT(0x09),
+    FILE_PAUSE(0x0A),
+    FILE_RESUME_QUERY(0x0B),
+    FILE_RESUME_OFFSET(0x0C);
 
     companion object {
         fun fromCode(code: Byte): FrameType? = entries.firstOrNull { it.code == code }
@@ -82,6 +85,21 @@ class ClipFrame(
         fun createFileAbort(transferId: String = ""): ClipFrame {
             val bytes = transferId.toByteArray(Charsets.UTF_8)
             return ClipFrame(FrameType.FILE_ABORT, ByteArray(32), bytes)
+        }
+
+        fun createFilePause(json: String): ClipFrame {
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.FILE_PAUSE, ByteArray(32), bytes)
+        }
+
+        fun createFileResumeQuery(json: String): ClipFrame {
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.FILE_RESUME_QUERY, ByteArray(32), bytes)
+        }
+
+        fun createFileResumeOffset(json: String): ClipFrame {
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            return ClipFrame(FrameType.FILE_RESUME_OFFSET, ByteArray(32), bytes)
         }
 
         fun deserialize(bytes: ByteArray): ClipFrame? {

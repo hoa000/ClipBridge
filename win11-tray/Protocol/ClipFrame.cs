@@ -14,7 +14,10 @@ public enum FrameType : byte
     FileStart = 0x06,
     FileChunk = 0x07,
     FileEnd = 0x08,
-    FileAbort = 0x09
+    FileAbort = 0x09,
+    FilePause = 0x0A,
+    FileResumeQuery = 0x0B,
+    FileResumeOffset = 0x0C
 }
 
 public sealed record ClipFrame(FrameType Type, byte[] Sha256, byte[] Payload)
@@ -77,6 +80,24 @@ public sealed record ClipFrame(FrameType Type, byte[] Sha256, byte[] Payload)
     {
         var bytes = string.IsNullOrEmpty(transferId) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(transferId);
         return new ClipFrame(FrameType.FileAbort, new byte[32], bytes);
+    }
+
+    public static ClipFrame CreateFilePause(string json)
+    {
+        var bytes = string.IsNullOrEmpty(json) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(json);
+        return new ClipFrame(FrameType.FilePause, new byte[32], bytes);
+    }
+
+    public static ClipFrame CreateFileResumeQuery(string json)
+    {
+        var bytes = Encoding.UTF8.GetBytes(json);
+        return new ClipFrame(FrameType.FileResumeQuery, new byte[32], bytes);
+    }
+
+    public static ClipFrame CreateFileResumeOffset(string json)
+    {
+        var bytes = Encoding.UTF8.GetBytes(json);
+        return new ClipFrame(FrameType.FileResumeOffset, new byte[32], bytes);
     }
 
     public byte[] Serialize()

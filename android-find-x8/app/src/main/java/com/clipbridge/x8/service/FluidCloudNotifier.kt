@@ -68,41 +68,15 @@ class FluidCloudNotifier(private val context: Context) {
         capsuleText: String,
         detailText: String,
         enableFluidCloud: Boolean,
-        alert: Boolean = false
+        alert: Boolean = false,
+        activeTransferId: String? = null,
+        pausedTransferId: String? = null
     ): Notification {
         val openMainIntent = Intent(context, MainActivity::class.java)
         val mainPi = PendingIntent.getActivity(
             context, 0, openMainIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val pushPi = if (ShizukuClipboardBridge.isAuthorized()) {
-            val pushServiceIntent = Intent(context, ClipSyncService::class.java).apply {
-                action = ClipSyncService.ACTION_PUSH_CLIPBOARD
-            }
-            PendingIntent.getService(
-                context, 1, pushServiceIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        } else {
-            val pushClipIntent = Intent(context, ClipboardReadActivity::class.java).apply {
-                putExtra(ClipboardReadActivity.EXTRA_TRIGGER_SOURCE, ClipboardReadActivity.SOURCE_MANUAL)
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
-                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                )
-            }
-            PendingIntent.getActivity(
-                context, 1, pushClipIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        }
-        val pushAction = Notification.Action.Builder(
-            Icon.createWithResource(context, android.R.drawable.ic_menu_send),
-            "推送剪切板",
-            pushPi
-        ).build()
 
         val cleanTitleTag = capsuleText.trim('\u2007', ' ')
         val titleText = "ClipBridge · $cleanTitleTag"
@@ -113,7 +87,103 @@ class FluidCloudNotifier(private val context: Context) {
             .setOngoing(true)
             .setOnlyAlertOnce(!alert)
             .setContentIntent(mainPi)
-            .addAction(pushAction)
+
+        if (!activeTransferId.isNullOrBlank()) {
+            val pausePi = PendingIntent.getService(
+                context,
+                11,
+                Intent(context, ClipSyncService::class.java).apply {
+                    action = ClipSyncService.ACTION_PAUSE_TRANSFER
+                    putExtra(ClipSyncService.EXTRA_TRANSFER_ID, activeTransferId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val cancelPi = PendingIntent.getService(
+                context,
+                12,
+                Intent(context, ClipSyncService::class.java).apply {
+                    action = ClipSyncService.ACTION_CANCEL_TRANSFER
+                    putExtra(ClipSyncService.EXTRA_TRANSFER_ID, activeTransferId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_media_pause),
+                    "暂停",
+                    pausePi
+                ).build()
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_close_clear_cancel),
+                    "取消",
+                    cancelPi
+                ).build()
+            )
+        } else if (!pausedTransferId.isNullOrBlank()) {
+            val resumePi = PendingIntent.getService(
+                context,
+                13,
+                Intent(context, ClipSyncService::class.java).apply {
+                    action = ClipSyncService.ACTION_RESUME_TRANSFER
+                    putExtra(ClipSyncService.EXTRA_TRANSFER_ID, pausedTransferId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val cancelPi = PendingIntent.getService(
+                context,
+                14,
+                Intent(context, ClipSyncService::class.java).apply {
+                    action = ClipSyncService.ACTION_CANCEL_TRANSFER
+                    putExtra(ClipSyncService.EXTRA_TRANSFER_ID, pausedTransferId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_media_play),
+                    "继续",
+                    resumePi
+                ).build()
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_close_clear_cancel),
+                    "取消",
+                    cancelPi
+                ).build()
+            )
+        } else {
+            val pushPi = if (ShizukuClipboardBridge.isAuthorized()) {
+                val pushServiceIntent = Intent(context, ClipSyncService::class.java).apply {
+                    action = ClipSyncService.ACTION_PUSH_CLIPBOARD
+                }
+                PendingIntent.getService(
+                    context, 1, pushServiceIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            } else {
+                val pushClipIntent = Intent(context, ClipboardReadActivity::class.java).apply {
+                    putExtra(ClipboardReadActivity.EXTRA_TRIGGER_SOURCE, ClipboardReadActivity.SOURCE_MANUAL)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                    )
+                }
+                PendingIntent.getActivity(
+                    context, 1, pushClipIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            val pushAction = Notification.Action.Builder(
+                Icon.createWithResource(context, android.R.drawable.ic_menu_send),
+                "推送剪切板",
+                pushPi
+            ).build()
+            builder.addAction(pushAction)
+        }
 
         if (detailText.isNotBlank()) {
             builder.setContentText(detailText)
@@ -144,14 +214,21 @@ class FluidCloudNotifier(private val context: Context) {
         detailText: String,
         enableFluidCloud: Boolean,
         force: Boolean = false,
-        alert: Boolean = false
+        alert: Boolean = false,
+        pausedTransferId: String? = null
     ) {
         val now = System.currentTimeMillis()
         if (!force && !alert && now - lastUpdateTs < 5000L) return
         lastUpdateTs = now
         nm.notify(
             NOTIFICATION_ID,
-            buildNotification(capsuleText, detailText, enableFluidCloud, alert = alert)
+            buildNotification(
+                capsuleText,
+                detailText,
+                enableFluidCloud,
+                alert = alert,
+                pausedTransferId = pausedTransferId
+            )
         )
     }
 
@@ -164,7 +241,8 @@ class FluidCloudNotifier(private val context: Context) {
         detailText: String,
         progress: Int,
         enableFluidCloud: Boolean,
-        force: Boolean = false
+        force: Boolean = false,
+        activeTransferId: String? = null
     ): Boolean {
         val clamped = progress.coerceIn(0, 100)
         val now = System.currentTimeMillis()
@@ -182,7 +260,8 @@ class FluidCloudNotifier(private val context: Context) {
             buildNotification(
                 capsuleText = capsuleText,
                 detailText = detailText,
-                enableFluidCloud = enableFluidCloud
+                enableFluidCloud = enableFluidCloud,
+                activeTransferId = activeTransferId
             )
         )
         return true

@@ -14,7 +14,9 @@ public enum TransferStage
 {
     Started,
     InProgress,
+    Paused,
     Completed,
+    Cancelled,
     Failed
 }
 
@@ -29,7 +31,10 @@ public sealed record TransferProgressInfo(
     long TransferredBytes,
     long TotalBytes,
     double BytesPerSecond = 0,
-    string? Message = null);
+    string? Message = null,
+    string? TransferId = null,
+    string? LocalPath = null,
+    string? PartPath = null);
 
 public sealed record TransferResult(bool Success, string? ErrorReason = null, bool ViaBluetooth = false);
 
@@ -44,12 +49,14 @@ public sealed class SyncCoordinator : IDisposable
     private readonly LanWebSocketServer _lan;
     private readonly CloudRelayClient _cloud;
     private readonly BluetoothSppServer _bt;
+    private readonly TransferManager _transferManager = new();
     private readonly object _dedupLock = new();
     private readonly Dictionary<string, DateTime> _recentRemoteHashes = new(StringComparer.Ordinal);
 
     public bool IsPaused { get; set; }
     public string Token => _config.Token;
     public string UsbStatusText => _usb.StatusText;
+    public TransferManager Transfers => _transferManager;
 
     public event Action<string>? StatusChanged;
     public event Action<string>? UsbStatusChanged;
@@ -163,12 +170,67 @@ public sealed class SyncCoordinator : IDisposable
 
     private void OnRemoteFrameReceived(ClipFrame frame)
     {
+        if (frame.Type == FrameType.FilePause)
+        {
+            var id = ExtractTransferControlId(frame.Payload);
+            if (!string.IsNullOrEmpty(id))
+            {
+                _lan.PauseTransfer(id, sendRemoteControl: false);
+                var existing = _transferManager.GetById(id);
+                if (existing != null && existing.Status == TransferTaskStatus.Active)
+                {
+                    _transferManager.UpdateProgress(existing.TransferId, existing.TransferredBytes, existing.TotalBytes, 0, TransferTaskStatus.Paused, "对端已暂停传输", forcePersist: true);
+                }
+            }
+            return;
+        }
+        if (frame.Type == FrameType.FileAbort)
+        {
+            var id = ExtractTransferControlId(frame.Payload);
+            if (!string.IsNullOrEmpty(id))
+            {
+                _lan.CancelTransfer(id, sendRemoteControl: false);
+                var existing = _transferManager.GetById(id);
+                if (existing != null)
+                {
+                    DeletePartIfPresent(existing.PartPath);
+                    _transferManager.UpdateProgress(existing.TransferId, existing.TransferredBytes, existing.TotalBytes, 0, TransferTaskStatus.Cancelled, "对端已取消传输", forcePersist: true);
+                }
+            }
+            return;
+        }
+
         if (IsPaused) return;
         if (frame.Type is FrameType.Text or FrameType.Image && IsDuplicateRemoteFrame(frame.HashHex))
         {
             return;
         }
         _uiContext.Post(_ => _clipboard.ApplyRemoteFrame(frame), null);
+    }
+
+    private static string ExtractTransferControlId(byte[] payload)
+    {
+        if (payload.Length == 0) return string.Empty;
+        var text = System.Text.Encoding.UTF8.GetString(payload).Trim();
+        if (text.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(text);
+                if (doc.RootElement.TryGetProperty("transferId", out var tid) && !string.IsNullOrWhiteSpace(tid.GetString()))
+                    return tid.GetString()!;
+                if (doc.RootElement.TryGetProperty("batchId", out var bid) && !string.IsNullOrWhiteSpace(bid.GetString()))
+                    return bid.GetString()!;
+            }
+            catch { }
+        }
+        return text;
+    }
+
+    private static void DeletePartIfPresent(string? partPath)
+    {
+        if (string.IsNullOrWhiteSpace(partPath)) return;
+        try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
     }
 
     private bool IsDuplicateRemoteFrame(string hashHex)
@@ -207,7 +269,108 @@ public sealed class SyncCoordinator : IDisposable
 
     private void OnTransferProgress(TransferProgressInfo info)
     {
+        var effectiveId = !string.IsNullOrWhiteSpace(info.TransferId) ? info.TransferId : info.TransferKey;
+        var status = info.Stage switch
+        {
+            TransferStage.Started or TransferStage.InProgress => TransferTaskStatus.Active,
+            TransferStage.Paused => TransferTaskStatus.Paused,
+            TransferStage.Completed => TransferTaskStatus.Completed,
+            TransferStage.Cancelled => TransferTaskStatus.Cancelled,
+            _ => TransferTaskStatus.Failed
+        };
+        var channelLabel = info.ViaBluetooth ? "蓝牙" : CurrentDirectChannelLabel;
+        _transferManager.Upsert(new TransferTaskItem
+        {
+            TransferId = effectiveId,
+            BatchId = info.TransferKey,
+            Direction = info.Direction,
+            ViaBluetooth = info.ViaBluetooth,
+            ChannelLabel = channelLabel,
+            FileName = info.FileName,
+            LocalPath = info.LocalPath,
+            PartPath = info.PartPath,
+            FileIndex = info.FileIndex,
+            TotalFiles = info.TotalFiles,
+            TransferredBytes = info.TransferredBytes,
+            TotalBytes = info.TotalBytes,
+            BytesPerSecond = info.BytesPerSecond,
+            Status = status,
+            Message = info.Message
+        }, forcePersist: status != TransferTaskStatus.Active);
+
         _uiContext.Post(_ => TransferProgress?.Invoke(info), null);
+    }
+
+    public void PauseTransfer(string transferOrBatchId)
+    {
+        var item = _transferManager.GetById(transferOrBatchId);
+        if (item == null) return;
+        _lan.PauseTransfer(item.TransferId, sendRemoteControl: !item.ViaBluetooth);
+        _bt.PauseTransfer(item.TransferId, sendRemoteControl: item.ViaBluetooth);
+        _transferManager.UpdateProgress(
+            item.TransferId,
+            item.TransferredBytes,
+            item.TotalBytes,
+            0,
+            TransferTaskStatus.Paused,
+            "已暂停，可随时点击继续",
+            forcePersist: true);
+    }
+
+    public void CancelTransfer(string transferOrBatchId)
+    {
+        var item = _transferManager.GetById(transferOrBatchId);
+        if (item == null) return;
+        _lan.CancelTransfer(item.TransferId, sendRemoteControl: !item.ViaBluetooth);
+        _bt.CancelTransfer(item.TransferId, sendRemoteControl: item.ViaBluetooth);
+        DeletePartIfPresent(item.PartPath);
+        _transferManager.UpdateProgress(
+            item.TransferId,
+            item.TransferredBytes,
+            item.TotalBytes,
+            0,
+            TransferTaskStatus.Cancelled,
+            "已取消传输，临时文件已清理",
+            forcePersist: true);
+    }
+
+    public async Task<TransferResult> ResumeTransferAsync(string transferOrBatchId)
+    {
+        var item = _transferManager.GetById(transferOrBatchId);
+        if (item == null) return new TransferResult(false, "未找到该传输任务");
+
+        if (item.Direction == TransferDirection.Receive)
+        {
+            if (IsAnyConnected)
+            {
+                // 通知手机端重新发起/续传同一任务（简化：提示对端继续）
+                return new TransferResult(false, "接收任务断点已保留，请在手机端点击「继续」自动续传", item.ViaBluetooth);
+            }
+            return new TransferResult(false, "当前未连接到手机，连接后可在手机端点击继续", item.ViaBluetooth);
+        }
+
+        if (string.IsNullOrWhiteSpace(item.LocalPath) || !File.Exists(item.LocalPath))
+        {
+            return new TransferResult(false, "源文件路径不存在或已被移动，无法续传");
+        }
+
+        if (_lan.IsConnected)
+        {
+            var resumed = await _lan.OfferFilesToPhoneAsync(new[] { item.LocalPath }, item.BatchId);
+            return resumed
+                ? new TransferResult(true, ViaBluetooth: false)
+                : new TransferResult(false, "直连通道已断开，无法继续发送", ViaBluetooth: false);
+        }
+
+        if (_bt.IsConnected)
+        {
+            var resumed = await _bt.SendFilesAsync(new[] { item.LocalPath }, item.BatchId, new[] { item.TransferId });
+            return resumed
+                ? new TransferResult(true, ViaBluetooth: true)
+                : new TransferResult(false, "蓝牙发送中断，断点已保留", ViaBluetooth: true);
+        }
+
+        return new TransferResult(false, "未连接到 OPPO Find X8（USB / Wi-Fi / 蓝牙均未连接）");
     }
 
     public ChannelKind ActiveChannel

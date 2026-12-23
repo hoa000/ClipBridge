@@ -54,6 +54,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.clipbridge.x8.clipboard.ShizukuClipboardBridge
 import com.clipbridge.x8.service.ClipSyncService
 import com.clipbridge.x8.service.ClipboardAccessibilityService
+import com.clipbridge.x8.service.TransferStatus
 import com.clipbridge.x8.transport.BluetoothSppClient
 import com.clipbridge.x8.transport.CloudRelayClient
 import com.clipbridge.x8.transport.TransportChannel
@@ -106,6 +107,7 @@ private fun ClipBridgeScreen() {
     val isDark = isSystemInDarkTheme()
     val prefs = remember { context.getSharedPreferences("clipbridge", Context.MODE_PRIVATE) }
     val syncState by ClipSyncService.state.collectAsState()
+    val transferTasks by ClipSyncService.transfers.collectAsState()
 
     var token by remember { mutableStateOf(prefs.getString("token", "") ?: "") }
     var manualIp by remember { mutableStateOf(prefs.getString("manual_ip", "") ?: "") }
@@ -123,6 +125,7 @@ private fun ClipBridgeScreen() {
 
     var showPairingSheet by remember { mutableStateOf(false) }
     var showChannelSheet by remember { mutableStateOf(false) }
+    var showTransferSheet by remember { mutableStateOf(false) }
     var showBtDialog by remember { mutableStateOf(false) }
     var bondedDevices by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
 
@@ -462,7 +465,42 @@ private fun ClipBridgeScreen() {
 
                     SettingsDivider()
 
-                    // 行 2：后台同步通道
+                    // 行 3：传输管理（暂停 / 继续 / 取消 / 断点续传）
+                    val activeCount = transferTasks.count { it.status == TransferStatus.ACTIVE }
+                    val pausedCount = transferTasks.count { it.status == TransferStatus.PAUSED }
+                    val transferSummary = when {
+                        activeCount > 0 && pausedCount > 0 -> "进行中 $activeCount · 暂停 $pausedCount"
+                        activeCount > 0 -> "进行中 $activeCount"
+                        pausedCount > 0 -> "已暂停 $pausedCount（可续传）"
+                        transferTasks.isNotEmpty() -> "${transferTasks.size} 条记录"
+                        else -> "暂无任务"
+                    }
+                    SettingsRow(
+                        title = "传输管理",
+                        onClick = { showTransferSheet = true }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = transferSummary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (activeCount > 0 || pausedCount > 0) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            ChevronText()
+                        }
+                    }
+
+                    SettingsDivider()
+
+                    // 行 4：后台同步通道
                     SettingsRow(
                         title = "后台同步通道",
                         onClick = { showChannelSheet = true }
@@ -545,6 +583,18 @@ private fun ClipBridgeScreen() {
     }
 
     // 底部弹窗 1：电脑配对与多通道设置（USB / Wi-Fi / 虚拟组网 / 云端中转 / 蓝牙）
+    if (showTransferSheet) {
+        TransferManagerSheet(
+            tasks = transferTasks,
+            onDismiss = { showTransferSheet = false },
+            onPause = { ClipSyncService.pauseTransfer(it) },
+            onResume = { ClipSyncService.resumeTransfer(it) },
+            onCancel = { ClipSyncService.cancelTransfer(it) },
+            onRemove = { ClipSyncService.removeTransfer(it) },
+            onClearCompleted = { ClipSyncService.clearCompletedTransfers() }
+        )
+    }
+
     if (showPairingSheet) {
         var draftToken by remember(token) { mutableStateOf(token) }
         var draftIp by remember(manualIp) { mutableStateOf(manualIp) }

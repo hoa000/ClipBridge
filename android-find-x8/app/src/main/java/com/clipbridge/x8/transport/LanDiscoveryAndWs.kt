@@ -7,6 +7,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -19,14 +20,16 @@ import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
-import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LanDiscoveryAndWs(
     private val onStateChanged: (Boolean, String?, TransportChannel) -> Unit,
@@ -195,6 +198,30 @@ class LanDiscoveryAndWs(
         return ws.send(frame.serialize().toByteString())
     }
 
+    suspend fun queryUploadOffset(
+        ip: String,
+        port: Int,
+        token: String,
+        transferId: String
+    ): Long = withContext(Dispatchers.IO) {
+        try {
+            val encodedId = URLEncoder.encode(transferId, Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url("http://$ip:$port/upload/status?transferId=$encodedId")
+                .header("X-ClipBridge-Token", token)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext 0L
+                val body = resp.body?.string().orEmpty()
+                val json = JSONObject(body)
+                json.optLong("receivedBytes", 0L).coerceAtLeast(0L)
+            }
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
     suspend fun uploadFile(
         context: Context,
         uri: Uri,
@@ -203,26 +230,47 @@ class LanDiscoveryAndWs(
         ip: String,
         port: Int,
         token: String,
+        transferId: String,
         batchId: String,
         batchIndex: Int,
         batchTotal: Int,
         batchTotalBytes: Long = -1L,
+        offset: Long = 0L,
+        shouldStop: AtomicBoolean? = null,
+        onCallCreated: ((Call?) -> Unit)? = null,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            val safeOffset = if (offset > 0L && (fileSize <= 0L || offset < fileSize)) offset else 0L
+            val remainingLength = if (fileSize >= 0L) (fileSize - safeOffset).coerceAtLeast(0L) else -1L
             val encodedName = URLEncoder.encode(fileName, Charsets.UTF_8.name()).replace("+", "%20")
             val body = object : RequestBody() {
                 override fun contentType(): MediaType = "application/octet-stream".toMediaType()
-                override fun contentLength(): Long = if (fileSize >= 0L) fileSize else -1L
+                override fun contentLength(): Long = remainingLength
 
                 override fun writeTo(sink: BufferedSink) {
                     val input = context.contentResolver.openInputStream(uri)
                         ?: throw IOException("无法读取文件：$fileName")
                     input.use { stream ->
+                        if (safeOffset > 0L) {
+                            var toSkip = safeOffset
+                            while (toSkip > 0L) {
+                                val skipped = stream.skip(toSkip)
+                                if (skipped <= 0L) {
+                                    if (stream.read() == -1) break
+                                    toSkip -= 1L
+                                } else {
+                                    toSkip -= skipped
+                                }
+                            }
+                        }
                         val buffer = ByteArray(64 * 1024)
-                        var sent = 0L
+                        var sent = safeOffset
                         var sinceFlush = 0L
                         while (true) {
+                            if (shouldStop?.get() == true) {
+                                throw IOException("TRANSFER_STOPPED")
+                            }
                             val read = stream.read(buffer)
                             if (read <= 0) break
                             sink.write(buffer, 0, read)
@@ -243,9 +291,16 @@ class LanDiscoveryAndWs(
                 .url("http://$ip:$port/upload")
                 .header("X-ClipBridge-Token", token)
                 .header("X-File-Name", encodedName)
+                .header("X-Transfer-Id", transferId)
                 .header("X-Batch-Id", batchId)
                 .header("X-Batch-Index", batchIndex.toString())
                 .header("X-Batch-Total", batchTotal.toString())
+            if (safeOffset > 0L) {
+                reqBuilder.header("X-File-Offset", safeOffset.toString())
+            }
+            if (fileSize > 0L) {
+                reqBuilder.header("X-File-Size", fileSize.toString())
+            }
             if (batchTotalBytes > 0L) {
                 reqBuilder.header("X-Batch-Total-Bytes", batchTotalBytes.toString())
             }
@@ -253,13 +308,19 @@ class LanDiscoveryAndWs(
                 .post(body)
                 .build()
 
-            uploadClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty()
-                    return@withContext Result.failure(
-                        IOException("HTTP ${resp.code}${if (errBody.isNotBlank()) ": $errBody" else ""}")
-                    )
+            val call = uploadClient.newCall(req)
+            onCallCreated?.invoke(call)
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty()
+                        return@withContext Result.failure(
+                            IOException("HTTP ${resp.code}${if (errBody.isNotBlank()) ": $errBody" else ""}")
+                        )
+                    }
                 }
+            } finally {
+                onCallCreated?.invoke(null)
             }
             Result.success(Unit)
         } catch (e: Exception) {
@@ -267,44 +328,68 @@ class LanDiscoveryAndWs(
         }
     }
 
-    suspend fun downloadFile(
+    suspend fun downloadFileToPart(
         ip: String,
         port: Int,
         token: String,
         fileId: String,
-        outputStream: OutputStream,
+        partFile: File,
         totalBytes: Long,
+        shouldStop: AtomicBoolean? = null,
+        onCallCreated: ((Call?) -> Unit)? = null,
         onProgress: (receivedBytes: Long, totalBytes: Long) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            val req = Request.Builder()
+            val existingLen = if (partFile.exists()) partFile.length() else 0L
+            if (totalBytes > 0L && existingLen >= totalBytes) {
+                onProgress(totalBytes, totalBytes)
+                return@withContext Result.success(Unit)
+            }
+
+            val reqBuilder = Request.Builder()
                 .url("http://$ip:$port/download/$fileId")
                 .header("X-ClipBridge-Token", token)
                 .get()
-                .build()
+            if (existingLen > 0L) {
+                reqBuilder.header("Range", "bytes=$existingLen-")
+            }
 
-            uploadClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty()
-                    return@withContext Result.failure(
-                        IOException("HTTP ${resp.code}${if (errBody.isNotBlank()) ": $errBody" else ""}")
-                    )
-                }
-
-                val body = resp.body ?: return@withContext Result.failure(IOException("空响应体"))
-                val expected = if (totalBytes > 0L) totalBytes else body.contentLength()
-                body.byteStream().use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    var received = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        outputStream.write(buffer, 0, read)
-                        received += read
-                        onProgress(received, expected)
+            val call = uploadClient.newCall(reqBuilder.build())
+            onCallCreated?.invoke(call)
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty()
+                        return@withContext Result.failure(
+                            IOException("HTTP ${resp.code}${if (errBody.isNotBlank()) ": $errBody" else ""}")
+                        )
                     }
-                    outputStream.flush()
+
+                    val body = resp.body ?: return@withContext Result.failure(IOException("空响应体"))
+                    val isPartial = resp.code == 206 && existingLen > 0L
+                    val startOffset = if (isPartial) existingLen else 0L
+                    val expected = if (totalBytes > 0L) totalBytes else (if (body.contentLength() >= 0L) startOffset + body.contentLength() else -1L)
+
+                    FileOutputStream(partFile, isPartial).use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            var received = startOffset
+                            while (true) {
+                                if (shouldStop?.get() == true) {
+                                    throw IOException("TRANSFER_STOPPED")
+                                }
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                received += read
+                                onProgress(received, expected)
+                            }
+                            out.flush()
+                        }
+                    }
                 }
+            } finally {
+                onCallCreated?.invoke(null)
             }
             Result.success(Unit)
         } catch (e: Exception) {

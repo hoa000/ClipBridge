@@ -31,6 +31,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly SyncCoordinator _coordinator;
     private readonly LocalIpcServer _ipcServer;
     private readonly Dictionary<string, long> _lastProgressToastTicks = new(StringComparer.Ordinal);
+    private TransferManagerForm? _transferForm;
     private uint _progressSeq;
 
     public TrayApplicationContext()
@@ -57,6 +58,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         var relaySettingsItem = new ToolStripMenuItem("云端中转设置...", null, OpenCloudRelaySettings);
 
         var sendFilesItem = new ToolStripMenuItem("发送文件...", null, ChooseAndSendFiles);
+        var transferManagerItem = new ToolStripMenuItem("传输管理...", null, OpenTransferManager);
         var openFolderItem = new ToolStripMenuItem("打开保存目录", null, OpenSaveDirectory);
         var setFolderItem = new ToolStripMenuItem("更改保存目录...", null, ChooseSaveDirectory);
 
@@ -77,6 +79,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(relaySettingsItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(sendFilesItem);
+        menu.Items.Add(transferManagerItem);
         menu.Items.Add(openFolderItem);
         menu.Items.Add(setFolderItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -324,6 +327,26 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private void OpenTransferManager(object? sender, EventArgs e)
+    {
+        try
+        {
+            if (_transferForm != null && !_transferForm.IsDisposed)
+            {
+                _transferForm.WindowState = FormWindowState.Normal;
+                _transferForm.Activate();
+                return;
+            }
+            _transferForm = new TransferManagerForm(_coordinator);
+            _transferForm.FormClosed += (_, _) => _transferForm = null;
+            _transferForm.Show();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.OpenTransferManager", ex);
+        }
+    }
+
     private void ChooseAndSendFiles(object? sender, EventArgs e)
     {
         using var dialog = new OpenFileDialog
@@ -487,6 +510,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             ? $"[{info.FileIndex + 1}/{info.TotalFiles}] {info.FileName}"
             : info.FileName;
 
+        var transferId = !string.IsNullOrWhiteSpace(info.TransferId) ? info.TransferId : info.TransferKey;
         switch (info.Stage)
         {
             case TransferStage.Started:
@@ -495,7 +519,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 var status = info.ViaBluetooth ? "蓝牙传输中（速度较慢，大文件建议连同一 Wi-Fi）" : "准备传输...";
                 var (valStr, displayStr, pct) = FormatProgressValues(info);
                 UpdateTrayTransferTooltip(info.Direction, pct);
-                TryShowProgressToast(tag, headerTitle, fileLabel, valStr, displayStr, status);
+                TryShowProgressToast(tag, transferId, headerTitle, fileLabel, valStr, displayStr, status);
                 break;
             }
             case TransferStage.InProgress:
@@ -513,6 +537,24 @@ public sealed class TrayApplicationContext : ApplicationContext
                 var (valStr, displayStr, pct) = FormatProgressValues(info);
                 UpdateTrayTransferTooltip(info.Direction, pct);
                 TryUpdateProgressToast(tag, fileLabel, valStr, displayStr, status);
+                break;
+            }
+            case TransferStage.Paused:
+            {
+                _lastProgressToastTicks.Remove(tag);
+                RestoreTrayTooltip();
+                var title = info.Direction == TransferDirection.Send ? "文件发送已暂停" : "文件接收已暂停";
+                var text = info.Message ?? $"已暂停「{info.FileName}」，断点已保留";
+                TryShowActionToast(tag, transferId, title, text, showResume: info.Direction == TransferDirection.Send);
+                break;
+            }
+            case TransferStage.Cancelled:
+            {
+                _lastProgressToastTicks.Remove(tag);
+                RestoreTrayTooltip();
+                var title = info.Direction == TransferDirection.Send ? "已取消发送" : "已取消接收";
+                var text = info.Message ?? $"已取消「{info.FileName}」";
+                ShowBalloon(title, text, toastTag: tag, toastGroup: TransferToastGroup);
                 break;
             }
             case TransferStage.Completed:
@@ -649,6 +691,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void TryShowProgressToast(
         string tag,
+        string transferId,
         string headerTitle,
         string progressTitle,
         string progressValue,
@@ -658,11 +701,17 @@ public sealed class TrayApplicationContext : ApplicationContext
         try
         {
             var safeHeader = SecurityElement.Escape(headerTitle) ?? string.Empty;
+            var safeId = SecurityElement.Escape(Uri.EscapeDataString(transferId)) ?? string.Empty;
             var xml = new XmlDocument();
             xml.LoadXml(
                 $"<toast><visual><binding template=\"ToastGeneric\"><text>{safeHeader}</text>" +
                 "<progress title=\"{progressTitle}\" value=\"{progressValue}\" valueStringOverride=\"{progressValueString}\" status=\"{progressStatus}\" />" +
-                "</binding></visual><audio silent=\"true\" /></toast>");
+                "</binding></visual>" +
+                "<actions>" +
+                $"<action content=\"暂停\" arguments=\"action=pause&amp;id={safeId}\" activationType=\"foreground\" />" +
+                $"<action content=\"取消\" arguments=\"action=cancel&amp;id={safeId}\" activationType=\"foreground\" />" +
+                "</actions>" +
+                "<audio silent=\"true\" /></toast>");
             var data = new NotificationData
             {
                 SequenceNumber = ++_progressSeq
@@ -679,11 +728,78 @@ public sealed class TrayApplicationContext : ApplicationContext
                 Data = data,
                 SuppressPopup = false
             };
+            toast.Activated += OnToastActivated;
             ToastNotificationManager.CreateToastNotifier(ToastAppId).Show(toast);
         }
         catch (Exception ex)
         {
             AppLogger.LogError("TrayApplicationContext.TryShowProgressToast", ex);
+        }
+    }
+
+    private void TryShowActionToast(string tag, string transferId, string title, string text, bool showResume)
+    {
+        try
+        {
+            var safeTitle = SecurityElement.Escape(title) ?? string.Empty;
+            var safeText = SecurityElement.Escape(text) ?? string.Empty;
+            var safeId = SecurityElement.Escape(Uri.EscapeDataString(transferId)) ?? string.Empty;
+            var actions = showResume
+                ? $"<action content=\"继续\" arguments=\"action=resume&amp;id={safeId}\" activationType=\"foreground\" />" +
+                  $"<action content=\"取消并删除\" arguments=\"action=cancel&amp;id={safeId}\" activationType=\"foreground\" />"
+                : $"<action content=\"传输管理\" arguments=\"action=open_transfers\" activationType=\"foreground\" />" +
+                  $"<action content=\"取消并删除\" arguments=\"action=cancel&amp;id={safeId}\" activationType=\"foreground\" />";
+
+            var xml = new XmlDocument();
+            xml.LoadXml(
+                $"<toast><visual><binding template=\"ToastGeneric\"><text>{safeTitle}</text><text>{safeText}</text></binding></visual>" +
+                $"<actions>{actions}</actions><audio silent=\"true\" /></toast>");
+            var toast = new ToastNotification(xml)
+            {
+                Tag = tag,
+                Group = TransferToastGroup,
+                SuppressPopup = false
+            };
+            toast.Activated += OnToastActivated;
+            ToastNotificationManager.CreateToastNotifier(ToastAppId).Show(toast);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("TrayApplicationContext.TryShowActionToast", ex);
+            ShowBalloon(title, text, ToolTipIcon.Warning, toastTag: tag, toastGroup: TransferToastGroup);
+        }
+    }
+
+    private void OnToastActivated(ToastNotification sender, object args)
+    {
+        if (args is not ToastActivatedEventArgs activated || string.IsNullOrWhiteSpace(activated.Arguments))
+        {
+            return;
+        }
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in activated.Arguments.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            dict[part[..eq]] = Uri.UnescapeDataString(part[(eq + 1)..]);
+        }
+        if (!dict.TryGetValue("action", out var action)) return;
+        dict.TryGetValue("id", out var id);
+
+        switch (action)
+        {
+            case "pause" when !string.IsNullOrWhiteSpace(id):
+                _coordinator.PauseTransfer(id);
+                break;
+            case "cancel" when !string.IsNullOrWhiteSpace(id):
+                _coordinator.CancelTransfer(id);
+                break;
+            case "resume" when !string.IsNullOrWhiteSpace(id):
+                _ = _coordinator.ResumeTransferAsync(id);
+                break;
+            case "open_transfers":
+                OpenTransferManager(null, EventArgs.Empty);
+                break;
         }
     }
 

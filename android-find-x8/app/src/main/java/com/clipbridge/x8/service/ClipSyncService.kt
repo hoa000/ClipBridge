@@ -32,9 +32,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Call
 import org.json.JSONObject
-import java.io.OutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class SyncUiState(
     val running: Boolean = false,
@@ -48,6 +51,10 @@ class ClipSyncService : Service() {
         const val ACTION_SEND_FILES = "com.clipbridge.x8.action.SEND_FILES"
         const val ACTION_SEND_SHARED_TEXT = "com.clipbridge.x8.action.SEND_SHARED_TEXT"
         const val ACTION_PUSH_CLIPBOARD = "com.clipbridge.x8.action.PUSH_CLIPBOARD"
+        const val ACTION_PAUSE_TRANSFER = "com.clipbridge.x8.action.PAUSE_TRANSFER"
+        const val ACTION_CANCEL_TRANSFER = "com.clipbridge.x8.action.CANCEL_TRANSFER"
+        const val ACTION_RESUME_TRANSFER = "com.clipbridge.x8.action.RESUME_TRANSFER"
+        const val EXTRA_TRANSFER_ID = "transfer_id"
         const val EXTRA_SHARED_TEXT = "shared_text"
         const val EXTRA_TOKEN = "token"
         const val EXTRA_MANUAL_IP = "manual_ip"
@@ -69,6 +76,9 @@ class ClipSyncService : Service() {
         private val _state = MutableStateFlow(SyncUiState())
         val state: StateFlow<SyncUiState> = _state
 
+        private val _transfers = MutableStateFlow<List<TransferTask>>(emptyList())
+        val transfers: StateFlow<List<TransferTask>> = _transfers
+
         @Volatile
         private var instance: ClipSyncService? = null
 
@@ -79,6 +89,26 @@ class ClipSyncService : Service() {
         fun currentChannel(): TransportChannel = activeChannelFlag
         fun isLanConnected(): Boolean = activeChannelFlag.isDirectTcp
         fun isAnyConnected(): Boolean = activeChannelFlag != TransportChannel.NONE
+
+        fun pauseTransfer(transferId: String) {
+            instance?.handlePauseTransfer(transferId)
+        }
+
+        fun cancelTransfer(transferId: String) {
+            instance?.handleCancelTransfer(transferId)
+        }
+
+        fun resumeTransfer(transferId: String) {
+            instance?.handleResumeTransfer(transferId)
+        }
+
+        fun removeTransfer(transferId: String) {
+            instance?.transferManager?.remove(transferId)
+        }
+
+        fun clearCompletedTransfers() {
+            instance?.transferManager?.clearCompleted()
+        }
 
         fun triggerClipboardPush(isManual: Boolean) {
             instance?.pushCurrentClipboard(isManual)
@@ -112,10 +142,21 @@ class ClipSyncService : Service() {
     private val recentRemoteHashes = HashMap<String, Long>()
 
     private lateinit var notifier: FluidCloudNotifier
+    private lateinit var transferManager: TransferManager
     private lateinit var clipboard: AndroidClipboardManager
     private lateinit var lan: LanDiscoveryAndWs
     private lateinit var cloud: CloudRelayClient
     private lateinit var bt: BluetoothSppClient
+
+    @Volatile
+    private var activeTransferId: String? = null
+    @Volatile
+    private var activeBatchId: String? = null
+    @Volatile
+    private var activeHttpCall: Call? = null
+    private val transferPauseRequested = AtomicBoolean(false)
+    private val transferCancelRequested = AtomicBoolean(false)
+    private var transfersObserveJob: Job? = null
 
     private var token = ""
     private var manualIp = ""
@@ -147,6 +188,10 @@ class ClipSyncService : Service() {
         super.onCreate()
         instance = this
         notifier = FluidCloudNotifier(this)
+        transferManager = TransferManager(this)
+        transfersObserveJob = scope.launch {
+            transferManager.tasksFlow.collect { list -> _transfers.value = list }
+        }
         clipboard = AndroidClipboardManager(
             context = this,
             onLocalClip = { frame -> handleLocalClip(frame, isManual = false) },
@@ -194,7 +239,7 @@ class ClipSyncService : Service() {
             onStateChanged = { connected ->
                 if (isServiceDestroyed) return@BluetoothSppClient
                 if (!connected) {
-                    abortBtReceiveIfActive("蓝牙连接已断开")
+                    pauseBtReceiveIfActive("蓝牙连接已断开，断点已保留")
                 }
                 refreshActiveChannelAndNotify()
             },
@@ -232,6 +277,21 @@ class ClipSyncService : Service() {
             }
             ACTION_PUSH_CLIPBOARD -> {
                 scope.launch { pushViaShizuku(isManual = true) }
+                return START_STICKY
+            }
+            ACTION_PAUSE_TRANSFER -> {
+                val tid = intent.getStringExtra(EXTRA_TRANSFER_ID).orEmpty()
+                if (tid.isNotBlank()) handlePauseTransfer(tid)
+                return START_STICKY
+            }
+            ACTION_CANCEL_TRANSFER -> {
+                val tid = intent.getStringExtra(EXTRA_TRANSFER_ID).orEmpty()
+                if (tid.isNotBlank()) handleCancelTransfer(tid)
+                return START_STICKY
+            }
+            ACTION_RESUME_TRANSFER -> {
+                val tid = intent.getStringExtra(EXTRA_TRANSFER_ID).orEmpty()
+                if (tid.isNotBlank()) handleResumeTransfer(tid)
                 return START_STICKY
             }
         }
@@ -414,7 +474,135 @@ class ClipSyncService : Service() {
         return list
     }
 
-    private suspend fun uploadFilesBatch(uris: List<Uri>) {
+    private fun handlePauseTransfer(id: String) {
+        val currentTid = activeTransferId
+        val currentBid = activeBatchId
+        val matchesActive = isUploading && (id == currentTid || id == currentBid)
+        if (matchesActive) {
+            transferPauseRequested.set(true)
+            try { activeHttpCall?.cancel() } catch (_: Exception) {}
+            sendRemotePause(id)
+        }
+        synchronized(btReceiveLock) {
+            val session = btReceiveSession
+            if (session != null && (session.transferId == id || session.batchId == id)) {
+                cleanupBtReceiveSessionLocked(deletePart = false)
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.PAUSED,
+                    transferredBytes = session.receivedBytes,
+                    message = "已暂停接收，断点已保留"
+                )
+                sendRemotePause(session.transferId)
+                isUploading = false
+                activeTransferId = null
+                activeBatchId = null
+                notifier.resetProgress()
+                showFluidCloudEvent("已暂停", "已暂停接收，点击继续可断点续传", pausedTransferId = session.transferId)
+                return
+            }
+        }
+        transferManager.getById(id)?.let { task ->
+            if (task.status == TransferStatus.ACTIVE) {
+                transferManager.updateStatus(task.transferId, TransferStatus.PAUSED, message = "已暂停，可随时继续")
+            }
+        }
+    }
+
+    private fun handleCancelTransfer(id: String) {
+        val currentTid = activeTransferId
+        val currentBid = activeBatchId
+        val matchesActive = isUploading && (id == currentTid || id == currentBid)
+        if (matchesActive) {
+            transferCancelRequested.set(true)
+            try { activeHttpCall?.cancel() } catch (_: Exception) {}
+            sendRemoteAbort(id)
+        }
+        synchronized(btReceiveLock) {
+            val session = btReceiveSession
+            if (session != null && (session.transferId == id || session.batchId == id)) {
+                cleanupBtReceiveSessionLocked(deletePart = true)
+                transferManager.deletePartFile(session.transferId)
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.CANCELLED,
+                    transferredBytes = session.receivedBytes,
+                    message = "已取消接收，临时文件已清理",
+                    clearPartPath = true
+                )
+                sendRemoteAbort(session.transferId)
+                isUploading = false
+                activeTransferId = null
+                activeBatchId = null
+                notifier.resetProgress()
+                showFluidCloudEvent("已取消", "已取消接收「${session.fileName}」")
+                return
+            }
+        }
+        transferManager.getById(id)?.let { task ->
+            transferManager.deletePartFile(task.transferId)
+            transferManager.updateStatus(
+                task.transferId,
+                TransferStatus.CANCELLED,
+                message = "已取消传输，临时文件已清理",
+                clearPartPath = true
+            )
+            sendRemoteAbort(task.transferId)
+        }
+    }
+
+    private fun handleResumeTransfer(id: String) {
+        val task = transferManager.getById(id) ?: return
+        scope.launch {
+            if (task.direction == TransferDirection.SEND) {
+                val uriStr = task.sourceUri
+                if (uriStr.isNullOrBlank()) {
+                    showFluidCloudEvent("未分享", "找不到源文件引用，请重新从系统分享发送", alert = true)
+                    return@launch
+                }
+                val uri = Uri.parse(uriStr)
+                uploadFilesBatch(
+                    uris = listOf(uri),
+                    existingBatchId = task.batchId,
+                    existingTransferIds = listOf(task.transferId)
+                )
+            } else {
+                if (task.viaBluetooth) {
+                    showFluidCloudEvent("待续传", "蓝牙接收断点已保留，请在电脑端点击「继续」")
+                } else {
+                    val ip = lan.connectedIp
+                    val port = lan.connectedPort
+                    val fileId = task.remoteFileId
+                    if (!lan.isConnected || ip == null || fileId.isNullOrBlank()) {
+                        showFluidCloudEvent("未接收", "直连通道未连接，连上后可点击继续", alert = true)
+                        return@launch
+                    }
+                    val offer = RemoteFileOffer(fileId, task.fileName, task.totalBytes, task.mimeType)
+                    downloadOffersInternal(task.batchId, listOf(offer))
+                }
+            }
+        }
+    }
+
+    private fun sendRemotePause(id: String) {
+        val json = JSONObject().apply {
+            put("transferId", id)
+            put("batchId", id)
+        }.toString()
+        val frame = ClipFrame.createFilePause(json)
+        if (lan.isConnected) lan.send(frame) else if (bt.isConnected) bt.sendFrame(frame)
+    }
+
+    private fun sendRemoteAbort(id: String) {
+        val frame = ClipFrame.createFileAbort(id)
+        if (lan.isConnected) lan.send(frame) else if (bt.isConnected) bt.sendFrame(frame)
+    }
+
+    private suspend fun uploadFilesBatch(
+        uris: List<Uri>,
+        existingBatchId: String? = null,
+        existingTransferIds: List<String>? = null
+    ) {
         uploadMutex.withLock {
             val ip = lan.connectedIp
             val port = lan.connectedPort
@@ -436,26 +624,64 @@ class ClipSyncService : Service() {
             val items = uris.mapIndexed { index, uri -> queryFileMeta(uri, index) }
             val allSizesKnown = items.all { it.size > 0L }
             val totalBatchBytes = if (allSizesKnown) items.sumOf { it.size } else -1L
-            val batchId = UUID.randomUUID().toString()
+            val batchId = existingBatchId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
             val totalCount = items.size
+            val channelLabel = if (useBt) "蓝牙" else directChannel.capsuleLabel
 
             restoreJob?.cancel()
             isUploading = true
+            activeBatchId = batchId
+            transferPauseRequested.set(false)
+            transferCancelRequested.set(false)
             notifier.resetProgress()
 
             var completedBytes = 0L
             var errorMsg: String? = null
+            var pausedTid: String? = null
+            var cancelled = false
 
             try {
                 for ((index, meta) in items.withIndex()) {
-                    val initPct = if (totalBatchBytes > 0L) {
-                        ((completedBytes * 100L) / totalBatchBytes).toInt().coerceIn(0, 100)
+                    val transferId = existingTransferIds?.getOrNull(index)?.takeIf { it.isNotBlank() }
+                        ?: "${batchId}_$index"
+                    activeTransferId = transferId
+                    val mime = contentResolver.getType(meta.uri)?.takeIf { it.isNotBlank() }
+                        ?: "application/octet-stream"
+
+                    val resumeOffset = if (useDirect) {
+                        lan.queryUploadOffset(ip, port, token, transferId)
                     } else {
-                        ((index * 100) / totalCount).coerceIn(0, 99)
+                        bt.queryRemoteOffset(transferId, meta.name, meta.size)
                     }
+
+                    transferManager.upsert(
+                        TransferTask(
+                            transferId = transferId,
+                            batchId = batchId,
+                            direction = TransferDirection.SEND,
+                            viaBluetooth = useBt,
+                            channelLabel = channelLabel,
+                            fileName = meta.name,
+                            sourceUri = meta.uri.toString(),
+                            mimeType = mime,
+                            fileIndex = index,
+                            totalFiles = totalCount,
+                            transferredBytes = resumeOffset,
+                            totalBytes = meta.size,
+                            status = TransferStatus.ACTIVE
+                        ),
+                        forcePersist = true
+                    )
+
+                    val initPct = when {
+                        totalBatchBytes > 0L -> (((completedBytes + resumeOffset) * 100L) / totalBatchBytes).toInt()
+                        meta.size > 0L -> ((resumeOffset * 100L) / meta.size).toInt()
+                        else -> ((index * 100) / totalCount)
+                    }.coerceIn(0, 100)
                     emitUploadProgress(meta.name, index, totalCount, initPct, viaBluetooth = useBt, force = true)
 
                     val result = if (useDirect) {
+                        val stopFlag = AtomicBoolean(false)
                         lan.uploadFile(
                             context = this@ClipSyncService,
                             uri = meta.uri,
@@ -464,26 +690,38 @@ class ClipSyncService : Service() {
                             ip = ip,
                             port = port,
                             token = token,
+                            transferId = transferId,
                             batchId = batchId,
                             batchIndex = index,
                             batchTotal = totalCount,
                             batchTotalBytes = totalBatchBytes,
+                            offset = resumeOffset,
+                            shouldStop = stopFlag,
+                            onCallCreated = { call -> activeHttpCall = call },
                             onProgress = { sentBytes, fileSize ->
+                                if (transferPauseRequested.get() || transferCancelRequested.get()) {
+                                    stopFlag.set(true)
+                                    try { activeHttpCall?.cancel() } catch (_: Exception) {}
+                                }
                                 val pct = when {
                                     totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
                                     fileSize > 0L -> ((sentBytes * 100L) / fileSize).toInt()
                                     else -> ((index * 100) / totalCount)
                                 }.coerceIn(0, 100)
+                                transferManager.updateStatus(
+                                    transferId,
+                                    TransferStatus.ACTIVE,
+                                    transferredBytes = sentBytes,
+                                    forcePersist = false
+                                )
                                 emitUploadProgress(meta.name, index, totalCount, pct, viaBluetooth = false, force = false)
                             }
                         )
                     } else {
-                        val mime = contentResolver.getType(meta.uri)?.takeIf { it.isNotBlank() }
-                            ?: "application/octet-stream"
                         bt.sendFile(
                             context = this@ClipSyncService,
                             uri = meta.uri,
-                            transferId = UUID.randomUUID().toString(),
+                            transferId = transferId,
                             batchId = batchId,
                             batchIndex = index,
                             batchTotal = totalCount,
@@ -491,46 +729,88 @@ class ClipSyncService : Service() {
                             fileSize = meta.size,
                             mime = mime,
                             batchTotalBytes = totalBatchBytes,
+                            resumeOffset = resumeOffset,
+                            shouldPause = transferPauseRequested,
+                            shouldCancel = transferCancelRequested,
                             onProgress = { sentBytes, fileSize ->
                                 val pct = when {
                                     totalBatchBytes > 0L -> (((completedBytes + sentBytes) * 100L) / totalBatchBytes).toInt()
                                     fileSize > 0L -> ((sentBytes * 100L) / fileSize).toInt()
                                     else -> ((index * 100) / totalCount)
                                 }.coerceIn(0, 100)
+                                transferManager.updateStatus(
+                                    transferId,
+                                    TransferStatus.ACTIVE,
+                                    transferredBytes = sentBytes,
+                                    forcePersist = false
+                                )
                                 emitUploadProgress(meta.name, index, totalCount, pct, viaBluetooth = true, force = false)
                             }
                         )
                     }
 
                     if (result.isFailure) {
-                        errorMsg = result.exceptionOrNull()?.message ?: "传输中断"
+                        val msg = result.exceptionOrNull()?.message.orEmpty()
+                        when {
+                            transferCancelRequested.get() || msg == "TRANSFER_CANCELLED" -> {
+                                cancelled = true
+                                transferManager.updateStatus(transferId, TransferStatus.CANCELLED, message = "已取消发送")
+                            }
+                            transferPauseRequested.get() || msg == "TRANSFER_PAUSED" -> {
+                                pausedTid = transferId
+                                transferManager.updateStatus(transferId, TransferStatus.PAUSED, message = "已暂停发送，断点已保留")
+                            }
+                            else -> {
+                                pausedTid = transferId
+                                errorMsg = msg.ifBlank { "传输中断" }
+                                transferManager.updateStatus(transferId, TransferStatus.PAUSED, message = "传输中断（已保留断点）：$errorMsg")
+                            }
+                        }
                         break
                     }
 
+                    transferManager.updateStatus(
+                        transferId,
+                        TransferStatus.COMPLETED,
+                        transferredBytes = if (meta.size > 0L) meta.size else 0L,
+                        message = "已发送到电脑"
+                    )
                     if (meta.size > 0L) {
                         completedBytes += meta.size
                     }
                 }
-                if (errorMsg == null) {
+                if (errorMsg == null && pausedTid == null && !cancelled) {
                     emitUploadProgress(items.last().name, totalCount - 1, totalCount, 100, viaBluetooth = useBt, force = true)
                     delay(250L)
                 }
             } finally {
+                activeHttpCall = null
+                activeTransferId = null
+                activeBatchId = null
                 isUploading = false
                 notifier.resetProgress()
             }
 
-            if (errorMsg == null) {
-                val viaTag = if (useBt) "（蓝牙）" else "（${directChannel.capsuleLabel}）"
-                val detail = if (totalCount == 1) {
-                    "已分享「${items[0].name}」到电脑$viaTag，可直接 Ctrl+V"
-                } else {
-                    "已分享 $totalCount 个文件到电脑$viaTag，可直接 Ctrl+V"
+            when {
+                cancelled -> {
+                    showFluidCloudEvent("已取消", "已取消发送")
                 }
-                showFluidCloudEvent("已分享", detail)
-            } else {
-                val channelName = if (useBt) "蓝牙" else directChannel.capsuleLabel
-                showFluidCloudEvent("未分享", "文件发送失败（$channelName）：$errorMsg", holdMs = 6500L, alert = true)
+                pausedTid != null && errorMsg == null -> {
+                    showFluidCloudEvent("已暂停", "发送已暂停，点击「继续」可断点续传", holdMs = 8000L, pausedTransferId = pausedTid)
+                }
+                pausedTid != null -> {
+                    val channelName = if (useBt) "蓝牙" else directChannel.capsuleLabel
+                    showFluidCloudEvent("已暂停", "连接中断（$channelName）：$errorMsg，可点「继续」续传", holdMs = 8000L, alert = true, pausedTransferId = pausedTid)
+                }
+                else -> {
+                    val viaTag = if (useBt) "（蓝牙）" else "（${directChannel.capsuleLabel}）"
+                    val detail = if (totalCount == 1) {
+                        "已分享「${items[0].name}」到电脑$viaTag，可直接 Ctrl+V"
+                    } else {
+                        "已分享 $totalCount 个文件到电脑$viaTag，可直接 Ctrl+V"
+                    }
+                    showFluidCloudEvent("已分享", detail)
+                }
             }
         }
     }
@@ -558,7 +838,8 @@ class ClipSyncService : Service() {
         capsule: String,
         detail: String,
         holdMs: Long = 5000L,
-        alert: Boolean = false
+        alert: Boolean = false,
+        pausedTransferId: String? = null
     ) {
         if (isUploading || isServiceDestroyed) return
         restoreJob?.cancel()
@@ -568,7 +849,8 @@ class ClipSyncService : Service() {
             notifDetail = detail,
             channel = computeActiveChannel(),
             force = true,
-            alert = alert
+            alert = alert,
+            pausedTransferId = pausedTransferId
         )
         restoreJob = scope.launch {
             delay(holdMs)
@@ -944,7 +1226,25 @@ class ClipSyncService : Service() {
                 return
             }
             FrameType.FILE_ABORT -> {
+                val id = extractControlId(frame.payload)
+                if (isUploading && (id.isBlank() || id == activeTransferId || id == activeBatchId)) {
+                    transferCancelRequested.set(true)
+                    try { activeHttpCall?.cancel() } catch (_: Exception) {}
+                }
                 abortBtReceiveIfActive("电脑端已取消传输")
+                return
+            }
+            FrameType.FILE_PAUSE -> {
+                val id = extractControlId(frame.payload)
+                if (isUploading && (id.isBlank() || id == activeTransferId || id == activeBatchId)) {
+                    transferPauseRequested.set(true)
+                    try { activeHttpCall?.cancel() } catch (_: Exception) {}
+                }
+                pauseBtReceiveIfActive("电脑端已暂停传输")
+                return
+            }
+            FrameType.FILE_RESUME_QUERY -> {
+                handleBtResumeQuery(frame)
                 return
             }
             FrameType.TEXT,
@@ -970,33 +1270,57 @@ class ClipSyncService : Service() {
         }
     }
 
+    private fun extractControlId(payload: ByteArray): String {
+        if (payload.isEmpty()) return ""
+        val text = payload.toString(Charsets.UTF_8).trim()
+        if (text.startsWith("{")) {
+            return try {
+                val obj = JSONObject(text)
+                obj.optString("transferId").ifBlank { obj.optString("batchId") }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+        return text
+    }
+
+    private fun handleBtResumeQuery(frame: ClipFrame) {
+        try {
+            val obj = JSONObject(frame.payload.toString(Charsets.UTF_8))
+            val tid = obj.optString("transferId")
+            val existing = if (tid.isNotBlank()) {
+                val f = transferManager.getPartFile(tid)
+                if (f.exists()) f.length() else 0L
+            } else 0L
+            val resp = JSONObject().apply {
+                put("transferId", tid)
+                put("offset", existing)
+            }.toString()
+            bt.sendFrame(ClipFrame.createFileResumeOffset(resp))
+        } catch (_: Exception) {
+        }
+    }
+
     private fun handleBtFileStart(frame: ClipFrame) {
         synchronized(btReceiveLock) {
-            cleanupBtReceiveSessionLocked(deletePending = true)
+            cleanupBtReceiveSessionLocked(deletePart = false)
             try {
                 val obj = JSONObject(frame.payload.toString(Charsets.UTF_8))
-                val transferId = obj.optString("transferId")
+                val rawTransferId = obj.optString("transferId")
                 val batchId = obj.optString("batchId")
                 val batchIndex = obj.optInt("batchIndex", 0)
                 val batchTotal = obj.optInt("batchTotal", 1).coerceAtLeast(1)
                 val fileName = obj.optString("name").ifBlank { "bt_file_${batchIndex + 1}.bin" }
                 val fileSize = obj.optLong("size", -1L)
+                val resumeOffset = obj.optLong("resumeOffset", 0L).coerceAtLeast(0L)
                 val incomingBatchTotalBytes = obj.optLong("batchTotalBytes", -1L)
                 val mime = obj.optString("mime").ifBlank { "application/octet-stream" }
 
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipBridge")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val targetUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IllegalStateException("无法创建保存文件：$fileName")
-                val out = contentResolver.openOutputStream(targetUri)
-                    ?: run {
-                        try { contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
-                        throw IllegalStateException("无法打开写入流")
-                    }
+                val transferId = rawTransferId.ifBlank { "${batchId.ifBlank { "bt" }}_$batchIndex" }
+                val partFile = transferManager.getPartFile(transferId)
+                val canAppend = resumeOffset > 0L && partFile.exists() && partFile.length() == resumeOffset
+                val startOffset = if (canAppend) resumeOffset else 0L
+                val out = java.io.FileOutputStream(partFile, canAppend)
 
                 val isNewBatch = batchId.isBlank() || batchId != btBatchId || batchIndex == 0
                 if (isNewBatch) {
@@ -1010,19 +1334,42 @@ class ClipSyncService : Service() {
 
                 restoreJob?.cancel()
                 isUploading = true
+                activeTransferId = transferId
+                activeBatchId = batchId.ifBlank { transferId }
 
                 btReceiveSession = BtReceiveSession(
                     transferId = transferId,
-                    batchId = batchId,
+                    batchId = batchId.ifBlank { transferId },
                     batchIndex = batchIndex,
                     batchTotal = batchTotal,
                     fileName = fileName,
                     fileSize = fileSize,
-                    targetUri = targetUri,
-                    outputStream = out
+                    mimeType = mime,
+                    partFile = partFile,
+                    outputStream = out,
+                    receivedBytes = startOffset
                 )
 
-                val initPct = computeBtReceivePercent(receivedInFile = 0L, fileSize = fileSize, batchIndex = batchIndex, batchTotal = batchTotal)
+                transferManager.upsert(
+                    TransferTask(
+                        transferId = transferId,
+                        batchId = batchId.ifBlank { transferId },
+                        direction = TransferDirection.RECEIVE,
+                        viaBluetooth = true,
+                        channelLabel = "蓝牙",
+                        fileName = fileName,
+                        partPath = partFile.absolutePath,
+                        mimeType = mime,
+                        fileIndex = batchIndex,
+                        totalFiles = batchTotal,
+                        transferredBytes = startOffset,
+                        totalBytes = fileSize,
+                        status = TransferStatus.ACTIVE
+                    ),
+                    forcePersist = true
+                )
+
+                val initPct = computeBtReceivePercent(receivedInFile = startOffset, fileSize = fileSize, batchIndex = batchIndex, batchTotal = batchTotal)
                 emitTransferProgress(
                     verb = "正在接收",
                     fileName = fileName,
@@ -1035,6 +1382,8 @@ class ClipSyncService : Service() {
             } catch (e: Exception) {
                 resetBtBatchStateLocked()
                 isUploading = false
+                activeTransferId = null
+                activeBatchId = null
                 notifier.resetProgress()
                 showFluidCloudEvent("未接收", "蓝牙接收初始化失败：${e.message ?: "未知错误"}")
             }
@@ -1049,6 +1398,12 @@ class ClipSyncService : Service() {
                     session.outputStream.write(frame.payload)
                     session.receivedBytes += frame.payload.size
                 }
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.ACTIVE,
+                    transferredBytes = session.receivedBytes,
+                    forcePersist = false
+                )
                 val pct = computeBtReceivePercent(
                     receivedInFile = session.receivedBytes,
                     fileSize = session.fileSize,
@@ -1065,11 +1420,19 @@ class ClipSyncService : Service() {
                     force = false
                 )
             } catch (e: Exception) {
-                cleanupBtReceiveSessionLocked(deletePending = true)
+                cleanupBtReceiveSessionLocked(deletePart = false)
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.PAUSED,
+                    transferredBytes = session.receivedBytes,
+                    message = "蓝牙写入中断，断点已保留"
+                )
                 resetBtBatchStateLocked()
                 isUploading = false
+                activeTransferId = null
+                activeBatchId = null
                 notifier.resetProgress()
-                showFluidCloudEvent("未接收", "蓝牙写入失败：${e.message ?: "存储异常"}")
+                showFluidCloudEvent("已暂停", "蓝牙写入中断，断点已保留", pausedTransferId = session.transferId)
             }
         }
     }
@@ -1085,10 +1448,16 @@ class ClipSyncService : Service() {
             try {
                 session.outputStream.flush()
                 session.outputStream.close()
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                contentResolver.update(session.targetUri, doneValues, null, null)
+                savePartToMediaStoreDownloads(session.partFile, session.fileName, session.mimeType)
+                try { session.partFile.delete() } catch (_: Exception) {}
+
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.COMPLETED,
+                    transferredBytes = if (session.fileSize > 0L) session.fileSize else session.receivedBytes,
+                    message = "已保存到 Download/ClipBridge",
+                    clearPartPath = true
+                )
                 finishedName = session.fileName
                 finishedTotal = session.batchTotal
                 isBatchDone = session.batchIndex + 1 >= session.batchTotal
@@ -1115,9 +1484,16 @@ class ClipSyncService : Service() {
                 )
             } catch (e: Exception) {
                 try { session.outputStream.close() } catch (_: Exception) {}
-                try { contentResolver.delete(session.targetUri, null, null) } catch (_: Exception) {}
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.PAUSED,
+                    transferredBytes = session.receivedBytes,
+                    message = "保存失败：${e.message ?: "存储异常"}"
+                )
                 resetBtBatchStateLocked()
                 isUploading = false
+                activeTransferId = null
+                activeBatchId = null
                 notifier.resetProgress()
                 showFluidCloudEvent("未接收", "蓝牙保存失败：${e.message ?: "存储异常"}")
                 return
@@ -1126,6 +1502,8 @@ class ClipSyncService : Service() {
             if (isBatchDone) {
                 resetBtBatchStateLocked()
                 isUploading = false
+                activeTransferId = null
+                activeBatchId = null
                 notifier.resetProgress()
             }
         }
@@ -1137,6 +1515,34 @@ class ClipSyncService : Service() {
                 "已接收 $finishedTotal 个文件（蓝牙）到 Download/ClipBridge"
             }
             showFluidCloudEvent("已接收", detail)
+        }
+    }
+
+    private fun savePartToMediaStoreDownloads(partFile: File, fileName: String, mime: String) {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipBridge")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val targetUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("无法创建保存文件：$fileName")
+        try {
+            val out = contentResolver.openOutputStream(targetUri)
+                ?: throw IllegalStateException("无法打开写入流")
+            out.use { dst ->
+                FileInputStream(partFile).use { src ->
+                    src.copyTo(dst, bufferSize = 64 * 1024)
+                }
+                dst.flush()
+            }
+            val doneValues = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            contentResolver.update(targetUri, doneValues, null, null)
+        } catch (e: Exception) {
+            try { contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
+            throw e
         }
     }
 
@@ -1159,35 +1565,77 @@ class ClipSyncService : Service() {
         btBatchTotalBytes = -1L
     }
 
-    private fun abortBtReceiveIfActive(reason: String) {
-        val hadActive: Boolean
+    private fun pauseBtReceiveIfActive(reason: String) {
+        var pausedTid: String? = null
         synchronized(btReceiveLock) {
-            hadActive = btReceiveSession != null
-            cleanupBtReceiveSessionLocked(deletePending = true)
-            resetBtBatchStateLocked()
-            if (hadActive) {
+            val session = btReceiveSession
+            if (session != null) {
+                pausedTid = session.transferId
+                cleanupBtReceiveSessionLocked(deletePart = false)
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.PAUSED,
+                    transferredBytes = session.receivedBytes,
+                    message = reason
+                )
+                resetBtBatchStateLocked()
                 isUploading = false
+                activeTransferId = null
+                activeBatchId = null
+                notifier.resetProgress()
+            }
+        }
+        if (pausedTid != null && !isServiceDestroyed) {
+            showFluidCloudEvent("已暂停", "蓝牙文件接收暂停：$reason", holdMs = 7000L, pausedTransferId = pausedTid)
+        }
+    }
+
+    private fun abortBtReceiveIfActive(reason: String) {
+        var hadActive = false
+        synchronized(btReceiveLock) {
+            val session = btReceiveSession
+            if (session != null) {
+                hadActive = true
+                cleanupBtReceiveSessionLocked(deletePart = true)
+                transferManager.deletePartFile(session.transferId)
+                transferManager.updateStatus(
+                    session.transferId,
+                    TransferStatus.CANCELLED,
+                    transferredBytes = session.receivedBytes,
+                    message = reason,
+                    clearPartPath = true
+                )
+                resetBtBatchStateLocked()
+                isUploading = false
+                activeTransferId = null
+                activeBatchId = null
                 notifier.resetProgress()
             }
         }
         if (hadActive && !isServiceDestroyed) {
-            showFluidCloudEvent("未接收", "蓝牙文件接收中断：$reason", holdMs = 6500L, alert = true)
+            showFluidCloudEvent("已取消", "蓝牙文件接收已取消：$reason", holdMs = 6500L)
         }
     }
 
-    private fun cleanupBtReceiveSessionLocked(deletePending: Boolean) {
+    private fun cleanupBtReceiveSessionLocked(deletePart: Boolean) {
         val session = btReceiveSession ?: return
         btReceiveSession = null
+        try { session.outputStream.flush() } catch (_: Exception) {}
         try { session.outputStream.close() } catch (_: Exception) {}
-        if (deletePending) {
-            try { contentResolver.delete(session.targetUri, null, null) } catch (_: Exception) {}
+        if (deletePart) {
+            try { session.partFile.delete() } catch (_: Exception) {}
         }
     }
 
     private suspend fun downloadOfferedFiles(frame: ClipFrame) {
-        val offers = parseFileOffers(frame.payload.toString(Charsets.UTF_8))
+        val root = try { JSONObject(frame.payload.toString(Charsets.UTF_8)) } catch (_: Exception) { return }
+        val batchId = root.optString("batchId").ifBlank { UUID.randomUUID().toString() }
+        val offers = parseFileOffers(root)
         if (offers.isEmpty()) return
+        downloadOffersInternal(batchId, offers)
+    }
 
+    private suspend fun downloadOffersInternal(batchId: String, offers: List<RemoteFileOffer>) {
         uploadMutex.withLock {
             val ip = lan.connectedIp
             val port = lan.connectedPort
@@ -1199,101 +1647,153 @@ class ClipSyncService : Service() {
             val totalCount = offers.size
             val allSizesKnown = offers.all { it.size > 0L }
             val totalBatchBytes = if (allSizesKnown) offers.sumOf { it.size } else -1L
+            val channelLabel = lan.connectedChannel.capsuleLabel
 
             restoreJob?.cancel()
             isUploading = true
+            activeBatchId = batchId
+            transferPauseRequested.set(false)
+            transferCancelRequested.set(false)
             notifier.resetProgress()
 
             var completedBytes = 0L
             var errorMsg: String? = null
+            var pausedTid: String? = null
+            var cancelled = false
 
             try {
                 for ((index, offer) in offers.withIndex()) {
-                    val initPct = if (totalBatchBytes > 0L) {
-                        ((completedBytes * 100L) / totalBatchBytes).toInt().coerceIn(0, 100)
-                    } else {
-                        ((index * 100) / totalCount).coerceIn(0, 99)
-                    }
+                    val transferId = offer.id
+                    activeTransferId = transferId
+                    val partFile = transferManager.getPartFile(transferId)
+                    val startOffset = if (partFile.exists()) partFile.length() else 0L
+
+                    transferManager.upsert(
+                        TransferTask(
+                            transferId = transferId,
+                            batchId = batchId,
+                            direction = TransferDirection.RECEIVE,
+                            viaBluetooth = false,
+                            channelLabel = channelLabel,
+                            fileName = offer.name,
+                            partPath = partFile.absolutePath,
+                            remoteFileId = offer.id,
+                            mimeType = offer.mime,
+                            fileIndex = index,
+                            totalFiles = totalCount,
+                            transferredBytes = startOffset,
+                            totalBytes = offer.size,
+                            status = TransferStatus.ACTIVE
+                        ),
+                        forcePersist = true
+                    )
+
+                    val initPct = when {
+                        totalBatchBytes > 0L -> (((completedBytes + startOffset) * 100L) / totalBatchBytes).toInt()
+                        offer.size > 0L -> ((startOffset * 100L) / offer.size).toInt()
+                        else -> ((index * 100) / totalCount)
+                    }.coerceIn(0, 100)
                     emitTransferProgress("正在接收", offer.name, index, totalCount, initPct, force = true)
 
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, offer.name)
-                        put(MediaStore.Downloads.MIME_TYPE, offer.mime)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipBridge")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    val targetUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (targetUri == null) {
-                        errorMsg = "无法创建保存文件：${offer.name}"
-                        break
-                    }
-
-                    val result = try {
-                        val out = contentResolver.openOutputStream(targetUri)
-                            ?: throw IllegalStateException("无法打开写入流")
-                        out.use { stream ->
-                            lan.downloadFile(
-                                ip = ip,
-                                port = port,
-                                token = token,
-                                fileId = offer.id,
-                                outputStream = stream,
-                                totalBytes = offer.size,
-                                onProgress = { receivedBytes, fileSize ->
-                                    val pct = when {
-                                        totalBatchBytes > 0L -> (((completedBytes + receivedBytes) * 100L) / totalBatchBytes).toInt()
-                                        fileSize > 0L -> ((receivedBytes * 100L) / fileSize).toInt()
-                                        else -> ((index * 100) / totalCount)
-                                    }.coerceIn(0, 100)
-                                    emitTransferProgress("正在接收", offer.name, index, totalCount, pct, force = false)
-                                }
+                    val stopFlag = AtomicBoolean(false)
+                    val result = lan.downloadFileToPart(
+                        ip = ip,
+                        port = port,
+                        token = token,
+                        fileId = offer.id,
+                        partFile = partFile,
+                        totalBytes = offer.size,
+                        shouldStop = stopFlag,
+                        onCallCreated = { call -> activeHttpCall = call },
+                        onProgress = { receivedBytes, fileSize ->
+                            if (transferPauseRequested.get() || transferCancelRequested.get()) {
+                                stopFlag.set(true)
+                                try { activeHttpCall?.cancel() } catch (_: Exception) {}
+                            }
+                            val pct = when {
+                                totalBatchBytes > 0L -> (((completedBytes + receivedBytes) * 100L) / totalBatchBytes).toInt()
+                                fileSize > 0L -> ((receivedBytes * 100L) / fileSize).toInt()
+                                else -> ((index * 100) / totalCount)
+                            }.coerceIn(0, 100)
+                            transferManager.updateStatus(
+                                transferId,
+                                TransferStatus.ACTIVE,
+                                transferredBytes = receivedBytes,
+                                forcePersist = false
                             )
+                            emitTransferProgress("正在接收", offer.name, index, totalCount, pct, force = false)
                         }
-                    } catch (e: Exception) {
-                        Result.failure(e)
-                    }
+                    )
 
                     if (result.isFailure) {
-                        try { contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
-                        errorMsg = result.exceptionOrNull()?.message ?: "下载中断"
+                        when {
+                            transferCancelRequested.get() -> {
+                                cancelled = true
+                                try { partFile.delete() } catch (_: Exception) {}
+                                transferManager.updateStatus(transferId, TransferStatus.CANCELLED, message = "已取消接收，临时文件已清理", clearPartPath = true)
+                            }
+                            transferPauseRequested.get() -> {
+                                pausedTid = transferId
+                                val saved = if (partFile.exists()) partFile.length() else 0L
+                                transferManager.updateStatus(transferId, TransferStatus.PAUSED, transferredBytes = saved, message = "已暂停接收，断点已保留")
+                            }
+                            else -> {
+                                pausedTid = transferId
+                                errorMsg = result.exceptionOrNull()?.message ?: "下载中断"
+                                val saved = if (partFile.exists()) partFile.length() else 0L
+                                transferManager.updateStatus(transferId, TransferStatus.PAUSED, transferredBytes = saved, message = "接收中断（已保留断点）：$errorMsg")
+                            }
+                        }
                         break
                     }
 
-                    val doneValues = ContentValues().apply {
-                        put(MediaStore.Downloads.IS_PENDING, 0)
-                    }
-                    contentResolver.update(targetUri, doneValues, null, null)
+                    savePartToMediaStoreDownloads(partFile, offer.name, offer.mime)
+                    try { partFile.delete() } catch (_: Exception) {}
+                    transferManager.updateStatus(
+                        transferId,
+                        TransferStatus.COMPLETED,
+                        transferredBytes = if (offer.size > 0L) offer.size else 0L,
+                        message = "已保存到 Download/ClipBridge",
+                        clearPartPath = true
+                    )
 
                     if (offer.size > 0L) {
                         completedBytes += offer.size
                     }
                 }
 
-                if (errorMsg == null) {
+                if (errorMsg == null && pausedTid == null && !cancelled) {
                     emitTransferProgress("正在接收", offers.last().name, totalCount - 1, totalCount, 100, force = true)
                     delay(250L)
                 }
             } finally {
+                activeHttpCall = null
+                activeTransferId = null
+                activeBatchId = null
                 isUploading = false
                 notifier.resetProgress()
             }
 
-            if (errorMsg == null) {
-                val detail = if (totalCount == 1) {
-                    "已接收「${offers[0].name}」到 Download/ClipBridge"
-                } else {
-                    "已接收 $totalCount 个文件到 Download/ClipBridge"
+            when {
+                cancelled -> showFluidCloudEvent("已取消", "已取消接收")
+                pausedTid != null && errorMsg == null ->
+                    showFluidCloudEvent("已暂停", "接收已暂停，点击「继续」可断点续传", holdMs = 8000L, pausedTransferId = pausedTid)
+                pausedTid != null ->
+                    showFluidCloudEvent("已暂停", "接收中断：$errorMsg，断点已保留", holdMs = 8000L, alert = true, pausedTransferId = pausedTid)
+                else -> {
+                    val detail = if (totalCount == 1) {
+                        "已接收「${offers[0].name}」到 Download/ClipBridge"
+                    } else {
+                        "已接收 $totalCount 个文件到 Download/ClipBridge"
+                    }
+                    showFluidCloudEvent("已接收", detail)
                 }
-                showFluidCloudEvent("已接收", detail)
-            } else {
-                showFluidCloudEvent("未接收", "接收失败：$errorMsg", holdMs = 6500L, alert = true)
             }
         }
     }
 
-    private fun parseFileOffers(jsonText: String): List<RemoteFileOffer> {
+    private fun parseFileOffers(root: JSONObject): List<RemoteFileOffer> {
         return try {
-            val root = JSONObject(jsonText)
             val arr = root.optJSONArray("files") ?: return emptyList()
             val list = ArrayList<RemoteFileOffer>(arr.length())
             for (i in 0 until arr.length()) {
@@ -1341,7 +1841,7 @@ class ClipSyncService : Service() {
     }
 
     private fun emitProgress(capsule: String, detail: String, pct: Int, force: Boolean) {
-        if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force)) {
+        if (notifier.updateProgress(capsule, detail, pct, fluidCloudEnabled, force, activeTransferId = activeTransferId)) {
             _state.value = SyncUiState(true, "$pct%", detail, computeActiveChannel())
         }
     }
@@ -1352,7 +1852,8 @@ class ClipSyncService : Service() {
         notifDetail: String = uiDetail,
         channel: TransportChannel = computeActiveChannel(),
         force: Boolean = false,
-        alert: Boolean = false
+        alert: Boolean = false,
+        pausedTransferId: String? = null
     ) {
         if (isServiceDestroyed) return
         val modeChanged = _state.value.modeLabel != capsule ||
@@ -1367,7 +1868,8 @@ class ClipSyncService : Service() {
             detailText = notifDetail,
             enableFluidCloud = fluidCloudEnabled,
             force = force,
-            alert = alert
+            alert = alert,
+            pausedTransferId = pausedTransferId
         )
     }
 
@@ -1380,8 +1882,9 @@ class ClipSyncService : Service() {
         instance = null
         activeChannelFlag = TransportChannel.NONE
         synchronized(btReceiveLock) {
-            cleanupBtReceiveSessionLocked(deletePending = true)
+            cleanupBtReceiveSessionLocked(deletePart = false)
         }
+        transfersObserveJob?.cancel()
         restoreJob?.cancel()
         shizukuWatchJob?.cancel()
         loopJob?.cancel()
@@ -1408,8 +1911,9 @@ class ClipSyncService : Service() {
         val batchTotal: Int,
         val fileName: String,
         val fileSize: Long,
-        val targetUri: Uri,
-        val outputStream: OutputStream,
+        val mimeType: String,
+        val partFile: File,
+        val outputStream: java.io.OutputStream,
         var receivedBytes: Long = 0L
     )
 }
