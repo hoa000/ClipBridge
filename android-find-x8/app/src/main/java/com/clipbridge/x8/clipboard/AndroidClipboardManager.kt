@@ -26,10 +26,11 @@ class AndroidClipboardManager(
     private val onSensitiveSkipped: () -> Unit = {}
 ) {
     private val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    private val prefs = context.getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
     private val lock = Any()
     private var lastRemoteHash: String? = null
     private var lastRemoteTs: Long = 0L
-    private var lastLocalHash: String? = null
+    private var lastLocalHash: String? = prefs.getString("last_local_clip_hash", null)
 
     private val listener = ClipboardManager.OnPrimaryClipChangedListener {
         when (val result = readPrimaryClip(allowDuplicate = false)) {
@@ -63,11 +64,29 @@ class AndroidClipboardManager(
         when (val result = parseClipData(clip, allowDuplicate = false)) {
             is ClipReadResult.FrameReady -> {
                 synchronized(lock) {
-                    lastLocalHash = result.frame.hashHex
+                    setLastLocalHashLocked(result.frame.hashHex)
                 }
             }
             else -> Unit
         }
+    }
+
+    /**
+     * 亮屏/解锁保护期内静默同步当前剪切板哈希为基线，不触发推送。
+     */
+    fun refreshBaselineSilent() {
+        val clip = ShizukuClipboardBridge.readPrimaryClip() ?: try {
+            cm.primaryClip
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        parseClipData(clip, allowDuplicate = false)
+    }
+
+    private fun setLastLocalHashLocked(hash: String) {
+        lastLocalHash = hash
+        prefs.edit().putString("last_local_clip_hash", hash).apply()
     }
 
     /**
@@ -119,7 +138,7 @@ class AndroidClipboardManager(
                 }
             }
 
-            lastLocalHash = frame.hashHex
+            setLastLocalHashLocked(frame.hashHex)
         }
         return ClipReadResult.FrameReady(frame)
     }
@@ -185,7 +204,7 @@ class AndroidClipboardManager(
         val verified = verifyClipboardMatches(frame, expectedImageUri)
         if (verified) {
             synchronized(lock) {
-                lastLocalHash = frame.hashHex
+                setLastLocalHashLocked(frame.hashHex)
             }
         }
         return verified

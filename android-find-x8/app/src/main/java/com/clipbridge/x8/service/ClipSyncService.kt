@@ -1,9 +1,11 @@
 package com.clipbridge.x8.service
 
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Environment
@@ -178,6 +180,22 @@ class ClipSyncService : Service() {
     @Volatile
     private var isServiceDestroyed = false
 
+    @Volatile
+    private var unlockGraceUntilMs = 0L
+
+    private val screenUnlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                unlockGraceUntilMs = System.currentTimeMillis() + 2000L
+                scope.launch {
+                    clipboard.refreshBaselineSilent()
+                }
+            }
+        }
+    }
+    private var screenReceiverRegistered = false
+
     private val btReceiveLock = Any()
     private var btReceiveSession: BtReceiveSession? = null
     private var btBatchId: String? = null
@@ -194,9 +212,24 @@ class ClipSyncService : Service() {
         }
         clipboard = AndroidClipboardManager(
             context = this,
-            onLocalClip = { frame -> handleLocalClip(frame, isManual = false) },
+            onLocalClip = { frame ->
+                if (System.currentTimeMillis() < unlockGraceUntilMs) {
+                    return@AndroidClipboardManager
+                }
+                handleLocalClip(frame, isManual = false)
+            },
             onSensitiveSkipped = { showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过") }
         )
+
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            registerReceiver(screenUnlockReceiver, filter)
+            screenReceiverRegistered = true
+        } catch (_: Exception) {
+        }
 
         lan = LanDiscoveryAndWs(
             onStateChanged = { connected, ip, channel ->
@@ -423,6 +456,10 @@ class ClipSyncService : Service() {
     }
 
     private fun pushViaShizuku(isManual: Boolean) {
+        if (!isManual && System.currentTimeMillis() < unlockGraceUntilMs) {
+            clipboard.refreshBaselineSilent()
+            return
+        }
         when (val result = clipboard.readViaShizukuOnly(allowDuplicate = isManual)) {
             is ClipReadResult.FrameReady -> handleLocalClip(result.frame, isManual = isManual)
             ClipReadResult.SensitiveSkipped -> showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过")
@@ -435,6 +472,10 @@ class ClipSyncService : Service() {
     }
 
     fun pushCurrentClipboard(isManual: Boolean) {
+        if (!isManual && System.currentTimeMillis() < unlockGraceUntilMs) {
+            clipboard.refreshBaselineSilent()
+            return
+        }
         when (val result = clipboard.readPrimaryClip(allowDuplicate = isManual)) {
             is ClipReadResult.FrameReady -> handleLocalClip(result.frame, isManual = isManual)
             ClipReadResult.SensitiveSkipped -> showFluidCloudEvent("已跳过", "检测到敏感内容，已自动跳过")
@@ -1883,6 +1924,10 @@ class ClipSyncService : Service() {
         activeChannelFlag = TransportChannel.NONE
         synchronized(btReceiveLock) {
             cleanupBtReceiveSessionLocked(deletePart = false)
+        }
+        if (screenReceiverRegistered) {
+            try { unregisterReceiver(screenUnlockReceiver) } catch (_: Exception) {}
+            screenReceiverRegistered = false
         }
         transfersObserveJob?.cancel()
         restoreJob?.cancel()
