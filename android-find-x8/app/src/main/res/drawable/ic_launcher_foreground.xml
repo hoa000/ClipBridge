@@ -1,25 +1,70 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- 后方卡片（左上）：圆角矩形 x=32..63, y=29..66, r=5.5 -->
+    <!-- 后方卡片（左上）：雾海蓝半透明填充 + 通透雾蓝渐变描边 x=31..62, y=28..65, r=6.5 -->
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FF000000"
-        android:strokeWidth="4.2"
+        android:strokeWidth="4.0"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M37.5,29 L57.5,29 A5.5,5.5 0 0,1 63,34.5 L63,60.5 A5.5,5.5 0 0,1 57.5,66 L37.5,66 A5.5,5.5 0 0,1 32,60.5 L32,34.5 A5.5,5.5 0 0,1 37.5,29 Z" />
+        android:pathData="M37.5,28 L55.5,28 A6.5,6.5 0 0,1 62,34.5 L62,58.5 A6.5,6.5 0 0,1 55.5,65 L37.5,65 A6.5,6.5 0 0,1 31,58.5 L31,34.5 A6.5,6.5 0 0,1 37.5,28 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="31"
+                android:startY="28"
+                android:endX="62"
+                android:endY="65">
+                <item android:offset="0" android:color="#556B8DB8" />
+                <item android:offset="1" android:color="#774F74A6" />
+            </gradient>
+        </aapt:attr>
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="31"
+                android:startY="28"
+                android:endX="62"
+                android:endY="65">
+                <item android:offset="0" android:color="#B8FFFFFF" />
+                <item android:offset="0.55" android:color="#994F74A6" />
+                <item android:offset="1" android:color="#CC4F74A6" />
+            </gradient>
+        </aapt:attr>
+    </path>
 
-    <!-- 前方卡片（右下）：白底遮挡后方重叠部分 + 纯黑描边 x=45..76, y=42..79, r=5.5 -->
+    <!-- 前方卡片（右下）：半透明磨砂白玻璃填充（隐约透出后卡）+ 低饱和雾蓝通透描边 x=46..77, y=43..80, r=6.5 -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:strokeColor="#FF000000"
-        android:strokeWidth="4.2"
+        android:strokeWidth="4.0"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M50.5,42 L70.5,42 A5.5,5.5 0 0,1 76,47.5 L76,73.5 A5.5,5.5 0 0,1 70.5,79 L50.5,79 A5.5,5.5 0 0,1 45,73.5 L45,47.5 A5.5,5.5 0 0,1 50.5,42 Z" />
+        android:pathData="M52.5,43 L70.5,43 A6.5,6.5 0 0,1 77,49.5 L77,73.5 A6.5,6.5 0 0,1 70.5,80 L52.5,80 A6.5,6.5 0 0,1 46,73.5 L46,49.5 A6.5,6.5 0 0,1 52.5,43 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="46"
+                android:startY="43"
+                android:endX="77"
+                android:endY="80">
+                <item android:offset="0" android:color="#B8FFFFFF" />
+                <item android:offset="1" android:color="#88E4ECF7" />
+            </gradient>
+        </aapt:attr>
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="46"
+                android:startY="43"
+                android:endX="77"
+                android:endY="80">
+                <item android:offset="0" android:color="#DDFFFFFF" />
+                <item android:offset="0.45" android:color="#AA5B7FA8" />
+                <item android:offset="1" android:color="#CC4F74A6" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

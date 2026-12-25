@@ -18,15 +18,15 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 
 /**
- * 可选主题强调色预设（含系统动态取色）。
+ * 可选主题强调色预设（蓝色采用柔和雾海蓝，其余保持清晰鲜明色）。
  */
 enum class AppAccentTheme(
     val key: String,
     val label: String,
     val swatch: Color
 ) {
-    DYNAMIC("dynamic", "动态取色", Color(0xFF0A59F7)),
-    OCEAN_BLUE("blue", "极光蓝", Color(0xFF0A59F7)),
+    DYNAMIC("dynamic", "动态取色", Color(0xFF4F74A6)),
+    OCEAN_BLUE("blue", "雾海蓝", Color(0xFF4F74A6)),
     CYAN_TEAL("teal", "青碧蓝", Color(0xFF0891B2)),
     EMERALD("green", "翡翠绿", Color(0xFF059669)),
     SAGE_OLIVE("olive", "森系绿", Color(0xFF4D7C0F)),
@@ -76,10 +76,10 @@ private fun buildPresetColorScheme(
 }
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF0A59F7),
+    primary = Color(0xFF4F74A6),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE5EEFF),
-    onPrimaryContainer = Color(0xFF0842B8),
+    primaryContainer = Color(0xFFE4ECF7),
+    onPrimaryContainer = Color(0xFF2F4B73),
     secondary = Color(0xFF4F46E5),
     onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFEEF0FF),
@@ -88,7 +88,7 @@ private val LightColors = lightColorScheme(
     onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFFEF3C7),
     onTertiaryContainer = Color(0xFF92400E),
-    background = Color(0xFFF2F4F8),
+    background = Color(0xFFEBEEF5),
     onBackground = Color(0xFF14161A),
     surface = Color(0xFFFFFFFF),
     onSurface = Color(0xFF14161A),
@@ -103,10 +103,10 @@ private val LightColors = lightColorScheme(
 )
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFF5C9BFF),
-    onPrimary = Color(0xFF002057),
-    primaryContainer = Color(0xFF15294A),
-    onPrimaryContainer = Color(0xFFA8CBFF),
+    primary = Color(0xFF8AA8CF),
+    onPrimary = Color(0xFF142133),
+    primaryContainer = Color(0xFF223045),
+    onPrimaryContainer = Color(0xFFC4D6ED),
     secondary = Color(0xFF818CF8),
     onSecondary = Color(0xFF1E1B4B),
     secondaryContainer = Color(0xFF232547),
@@ -115,11 +115,11 @@ private val DarkColors = darkColorScheme(
     onTertiary = Color(0xFF422006),
     tertiaryContainer = Color(0xFF332610),
     onTertiaryContainer = Color(0xFFFDE68A),
-    background = Color(0xFF0C0E12),
+    background = Color(0xFF0A0C10),
     onBackground = Color(0xFFF1F3F7),
-    surface = Color(0xFF171920),
+    surface = Color(0xFF171A22),
     onSurface = Color(0xFFF1F3F7),
-    surfaceVariant = Color(0xFF22252F),
+    surfaceVariant = Color(0xFF212530),
     onSurfaceVariant = Color(0xFF98A0B0),
     outline = Color(0xFF3A3F4D),
     outlineVariant = Color(0xFF262A35),
